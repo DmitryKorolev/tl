@@ -6819,6 +6819,104 @@ def cliCopiedReplicaTests : IO (List Outcome) := do
        | .ok (some ah), .ok (some bh) => ah.pack > bh.pack
        | _, _ => false)]
 
+private def cliReviewRegressionTests : IO (List Outcome) := do
+  let root ← IO.FS.createTempDir
+  try
+    let file := root / "record.jsonl"
+    let input := "{\"id\":\"r\",\"title\":\"task\"}\n"
+    IO.FS.writeFile file input
+    let exactRead ← (readImportLines file.toString (some input.utf8ByteSize)).run
+    let grow ← (readImportLines file.toString (some input.utf8ByteSize)
+      (IO.FS.writeFile file (input ++ " "))).run
+    IO.FS.writeFile file input
+    let link := root / "link.jsonl"
+    let fifo := root / "pipe.jsonl"
+    let _ ← IO.Process.output { cmd := "ln", args := #["-s", file.toString, link.toString] }
+    let _ ← IO.Process.output { cmd := "mkfifo", args := #[fifo.toString] }
+    let linked ← (readImportLines link.toString).run
+    let piped ← (readImportLines fifo.toString).run
+    let dirs := root / "state"
+    let exe := ((← IO.currentDir) / ".lake" / "build" / "bin" / "tl").toString
+    let spawn (args : Array String) := IO.Process.spawn {
+      cmd := exe, args := args ++ #["--dir", dirs.toString, "--json"],
+      cwd := some root, stdout := .piped, stderr := .null }
+    let mut inits := #[]
+    for _ in [0:8] do
+      inits := inits.push (← spawn #["init"])
+    let mut created := 0
+    let mut replicas : Std.HashSet String := {}
+    let mut initOk := true
+    for child in inits do
+      let code ← child.wait
+      let reply := (Json.parse (← child.stdout.readToEnd)).toOption.getD .null
+      let data := (jGet reply "data").getD .null
+      initOk := initOk && code == 0
+      if jBool data "created" == some true then created := created + 1
+      if let some id := jStr data "replica" then replicas := replicas.insert id
+    let mut imports := #[]
+    for _ in [0:8] do
+      imports := imports.push (← spawn #["import", file.toString])
+    let mut imported := 0
+    let mut refused := 0
+    for child in imports do
+      if (← child.wait) == 0 then imported := imported + 1
+      let reply := (Json.parse (← child.stdout.readToEnd)).toOption.getD .null
+      if (jGet reply "error" >>= (jStr · "code")) == some "force-required" then refused := refused + 1
+    let rows ← run' ["list", "--dir", dirs.toString]
+    let id := (rows.toOption.bind (fun out => (jArr out.data "items").head? >>= (jStr · "id"))).getD ""
+    let dateRow (date expected : String) : IO Outcome := do
+      let answer ← IO.Process.output {
+        cmd := exe, cwd := some root, env := #[("TZ", some "America/Los_Angeles"), ("TL_UTC_OFFSET", none)],
+        args := #["defer", id, "--until", date, "--dir", dirs.toString, "--json"] }
+      let json := (Json.parse answer.stdout).toOption.getD .null
+      return check s!"defer resolves Los Angeles midnight on {date}"
+        (answer.exitCode == 0 && jSub json "data" "deferUntil" == some expected) answer.stdout
+    let beforeDst ← dateRow "2027-03-14" "2027-03-14T08:00:00Z"
+    let afterDst ← dateRow "2027-03-15" "2027-03-15T07:00:00Z"
+    let duplicate := root / "duplicates.jsonl"
+    let target := Tl.Import.importIssueId Tl.Import.SourceTag.defaultTag "A"
+    let duplicateRow (id : String) (structured : Bool) (value : String) :=
+      (Json.mkObj ([("id", .str id), ("title", .str id),
+        ("meta", Json.mkObj [("duplicate-of", .str value), ("ext:import", .str "shadow"),
+          ("import:source", .str "shadow")])] ++
+        if structured then [("duplicateOf", .str "A")] else [])).compress
+    IO.FS.writeFile duplicate ("{\"id\":\"A\",\"title\":\"A\"}\n" ++
+      String.intercalate "\n" [duplicateRow "conflict" true "wrong",
+        duplicateRow "agreement" true target, duplicateRow "raw" false "literal"])
+    let metaDir := (root / "metadata").toString
+    let installed ← run' ["import", duplicate.toString, "--dir", metaDir]
+    let checkMeta (source expected : String) : IO Outcome := do
+      let result ← run' ["show", "tl-" ++ Tl.Import.importIssueId Tl.Import.SourceTag.defaultTag source,
+        "--dir", metaDir]
+      let data := (result.toOption.map (·.data)).getD .null
+      return check s!"import chooses the expected metadata for {source}"
+        (installed.isOk && jSub data "meta" "duplicate-of" == some expected &&
+          jSub data "meta" "import:source" == some "import" &&
+          jSub data "meta" "ext:import" == some source) data.compress
+    let conflict ← checkMeta "conflict" ("tl-" ++ target)
+    let agreement ← checkMeta "agreement" ("tl-" ++ target)
+    let raw ← checkMeta "raw" "literal"
+    let stealth := root / "stealth"
+    let d := Dirs.ofStatePath stealth.toString
+    let failure ← (Tl.Cli.initAt stealth true (throw (.mk' .internal "injected mint failure"))).run
+    let interrupted ← (do return ((← isStealth d), (← loadReplica d).isNone) : TlM (Bool × Bool)).run
+    let retry ← (Tl.Cli.initAt stealth).run
+    let stillStealth ← (isStealth d).run
+    let hasCode {α : Type} (res : Except Tl.Error α) (code : Tl.ErrorCode) : Bool :=
+      match res with | .error err => err.code == code | .ok _ => false
+    return [beforeDst, afterDst, conflict, agreement, raw,
+      check "import accepts exactly the remaining byte budget" (exactRead.toOption.any (·.length == 1)),
+      check "import rejects growth after the inventory" (hasCode grow .forceRequired),
+      check "import refuses a symbolic link" (hasCode linked .unsafePath),
+      check "import refuses a FIFO without blocking" (hasCode piped .unsafePath),
+      check "parallel initializers publish one replica identity" (initOk && created == 1 && replicas.size == 1),
+      check "parallel imports admit exactly one unforced seed" (imported == 1 && refused == 7),
+      check "an interrupted stealth init preserves local-only mode on retry"
+        (hasCode failure .internal && interrupted.toOption == some (true, true) &&
+          retry.toOption.any Option.isSome && stillStealth.toOption == some true)]
+  finally
+    IO.FS.removeDirAll root
+
 def cliTests : IO (List Outcome) := do
   return parsedListFacetTests ++ (← cliBasicTests) ++ (← cliWorkLoopTests) ++ (← cliCloseGuardTests)
     ++ (← cliDepTests) ++ (← cliReparentTests) ++ (← cliResolutionTests) ++ (← cliUsageTests)
@@ -6833,7 +6931,7 @@ def cliTests : IO (List Outcome) := do
     ++ readyRankedTests
     ++ (← cliTreeDiamondTests) ++ (← cliTreePrefixDimTests) ++ (← cliHoistedHelperTests)
     ++ (← cliShortIdTests) ++ (← cliSyncPostureTests) ++ (← cliClaimSyncTests)
-    ++ (← cliSyncTwoCloneTests) ++ (← cliSyncDegradeTests) ++ (← cliSyncRecoveryTests)
+    ++ (← cliReviewRegressionTests) ++ (← cliSyncTwoCloneTests) ++ (← cliSyncDegradeTests) ++ (← cliSyncRecoveryTests)
     ++ (← cliSyncFalseCleanTests) ++ (← cliLogSinceTests) ++ (← cliLogUntilTests) ++ (← cliLogTitleTests) ++ (← cliLogTimeTests) ++ (← cliDeferTests) ++ (← cliStealthTests) ++ (← cliListDeferredTests)
     ++ (← cliListStatusTests) ++ (← cliListAssigneeTests) ++ (← cliListPriorityTests) ++ (← cliListBlockedTests) ++ (← cliListFacetComposeTests) ++ (← cliReadyFacetTests) ++ (← cliImportTests) ++ (← cliImportBoundsTests) ++ (← cliInitBoundaryTests) ++ (← cliShapePinTests) ++ (← cliBinaryTests) ++ (← cliGitEnvTests)
 

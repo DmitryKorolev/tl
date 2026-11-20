@@ -382,6 +382,7 @@ private def policyTests : List Outcome :=
         `Tl.Sync.markedRefresh_contains_ref,
         `Tl.Import.SourceTag.decode_encode,
         `Tl.Import.noncePayload_injective,
+        `Tl.Import.seedMetadata_lookup_reserved,
         `Tl.Sync.unionSegments_comm,
         `Tl.Sync.unionSegments_idem,
         `Tl.Kernel.mem_ready_iff,
@@ -594,7 +595,8 @@ private def inventoryScopeTests : IO (List Outcome) := do
   IO.FS.writeFile (base / "Tl.lean") "import Tl.Op\n"
   IO.FS.writeFile (base / "lakefile.lean") "import Lake\n"
   IO.FS.writeFile (base / "docs" / "notes.md") "prose, not a module\n"
-  let claimed ← unclaimedSources base layout
+  let missingRoot ← unclaimedSources base layout
+  let claimed ← unclaimedSources base { layout with rootSources := layout.rootSources.pop }
   IO.FS.createDirAll (base / "Bench")
   IO.FS.writeFile (base / "Bench" / "Sneaky.lean") "def y := 2\n"
   IO.FS.writeFile (base / "Loose.lean") "def z := 3\n"
@@ -652,6 +654,7 @@ private def inventoryScopeTests : IO (List Outcome) := do
   IO.FS.removeDirAll targets
   return [
     check "an all-claimed checkout reports nothing" claimed.isEmpty,
+    check "a missing registered root is refused" (missingRoot == #["Root.lean"]),
     check "a new top-level directory of Lean sources is reported"
       (unclaimed.contains "Bench"),
     check "a new root-level Lean module is reported" (unclaimed.contains "Loose.lean"),

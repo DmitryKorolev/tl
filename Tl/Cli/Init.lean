@@ -21,26 +21,23 @@ open Tl.Store
     replica file, not bare existence: an interrupted or hand-made empty
     `.tl` is *completed*, never reported as already-done (only an existing
     replica id must never be re-minted — that would fork identity). -/
-def initAt (path : System.FilePath) : TlM (Option Tl.Clock.Replica) := do
+def initAt (path : System.FilePath) (stealth : Bool := false)
+    (beforeMint : TlM Unit := pure ()) : TlM (Option Tl.Clock.Replica) := do
   let exists_ ← liftSys (fun e => .mk' .internal s!"{e}") path.pathExists
   if exists_ then
     unless ← liftSys (fun e => .mk' .internal s!"{e}") path.isDir do
       throw (.mk' .usage
         s!"a file named {path} is in the way — remove or rename it, then rerun `tl init`")
   let dirs := Dirs.ofStatePath path.toString
-  let already ← if exists_ then
-      (do pure (← loadReplica dirs).isSome)
-    else pure false
-  if already then
-    return none
   -- create `.tl` and `.tl/local` through the no-follow shim mkdir: a planted
   -- `.tl -> /evil` (or `.tl/local` symlink) is refused, never created
   -- through (ADR-0015 §6) — the stdlib createDirAll would follow it
   liftSys (mapSysError dirs.relLocal) (Sys.mkdirNoFollow dirs.base dirs.relLocal)
   -- the self-ignore is a `.tl` write, so it rides the same no-follow walk
   withStoreLock dirs .mutation fun held => do
+    if (← loadReplica dirs).isSome then return none
     writeSelfIgnore dirs held
-    let replica ← mintReplica dirs held
+    if stealth then markStealth dirs held
     -- seed the clock only when absent: completing a partial init must never
     -- truncate an existing clock to zero (that would skip the transact
     -- absent-arm reseed and regress monotonicity — ADR-0007). A present clock
@@ -51,7 +48,8 @@ def initAt (path : System.FilePath) : TlM (Option Tl.Clock.Replica) := do
     match clockState with
     | .ok none => persistClock dirs held Tl.Clock.Hlc.zero
     | _ => pure ()
-    return some replica
+    beforeMint
+    return some (← mintReplica dirs held)
 
 /-- The bare `tl init` entry (cwd-relative; the dispatch layer adds toplevel
     placement and `--json`). -/

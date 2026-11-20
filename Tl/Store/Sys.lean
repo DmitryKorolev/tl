@@ -44,6 +44,14 @@ def flagCreate : UInt32 := 32
 @[extern "tl_sys_open"]
 opaque openNoFollow (base : @&String) (rel : @&String) (flags : UInt32) : IO UInt32
 
+/-- Open a regular import file without following a symlink at the leaf. -/
+@[extern "tl_sys_open_import"]
+opaque openImport (path : @&String) : IO UInt32
+
+/-- Read up to the requested bytes from the open import file. -/
+@[extern "tl_sys_read_import"]
+opaque readImport (fd count : UInt32) : IO ByteArray
+
 /-- Read from the fd's current offset to EOF. -/
 @[extern "tl_sys_read_all"]
 opaque readAll (fd : UInt32) : IO ByteArray

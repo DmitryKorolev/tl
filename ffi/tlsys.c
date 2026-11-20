@@ -56,6 +56,13 @@ LEAN_EXPORT lean_obj_res tl_test_zero_write(lean_obj_arg w) {
 LEAN_EXPORT lean_obj_res tl_sys_open(b_lean_obj_arg base, b_lean_obj_arg rel, uint32_t flags, lean_obj_arg w) {
     (void)base; (void)rel; (void)flags; (void)w; return tl_sys_unsupported("open");
 }
+LEAN_EXPORT lean_obj_res tl_sys_open_import(b_lean_obj_arg path, lean_obj_arg w) {
+    (void)path; (void)w; return tl_sys_unsupported("open_import");
+}
+LEAN_EXPORT lean_obj_res tl_sys_read_import(uint32_t fd, uint32_t count, lean_obj_arg w) {
+    (void)fd; (void)count; (void)w; return tl_sys_unsupported("read_import");
+}
+
 LEAN_EXPORT lean_obj_res tl_sys_read_all(uint32_t fd, lean_obj_arg w) {
     (void)fd; (void)w; return tl_sys_unsupported("read_all");
 }
@@ -318,6 +325,45 @@ LEAN_EXPORT lean_obj_res tl_sys_mkdir(b_lean_obj_arg base, b_lean_obj_arg rel, l
     if (dirfd != AT_FDCWD) close(dirfd);
     free(dup);
     return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Check the actual opened inode. Nonblocking open also handles a file
+ * replaced by a FIFO between the import directory scan and this call. */
+LEAN_EXPORT lean_obj_res tl_sys_open_import(b_lean_obj_arg path, lean_obj_arg w) {
+    (void)w;
+    int fd;
+    do {
+        fd = open(lean_string_cstr(path), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return tl_sys_err("open_import", errno);
+
+    struct stat status;
+    int rc;
+    do {
+        rc = fstat(fd, &status);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0 || !S_ISREG(status.st_mode)) {
+        int error = rc < 0 ? errno : EINVAL;
+        close(fd);
+        return tl_sys_err("open_import", error);
+    }
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+LEAN_EXPORT lean_obj_res tl_sys_read_import(uint32_t fd, uint32_t count, lean_obj_arg w) {
+    (void)w;
+    lean_object *bytes = lean_alloc_sarray(1, count, count);
+    ssize_t n;
+    do {
+        n = read((int)fd, lean_sarray_cptr(bytes), count);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        int error = errno;
+        lean_dec(bytes);
+        return tl_sys_err("read_import", error);
+    }
+    lean_sarray_set_size(bytes, (size_t)n);
+    return lean_io_result_mk_ok(bytes);
 }
 
 LEAN_EXPORT lean_obj_res tl_sys_read_all(uint32_t fd, lean_obj_arg w) {

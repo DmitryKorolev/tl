@@ -75,6 +75,7 @@ def landmarkTheorems : Array Name := #[
   `Tl.Sync.markedRefresh_contains_ref,
   `Tl.Import.SourceTag.decode_encode,
   `Tl.Import.noncePayload_injective,
+  `Tl.Import.seedMetadata_lookup_reserved,
   `Tl.Sync.unionSegments_comm,
   `Tl.Sync.unionSegments_idem,
   `Tl.Kernel.mem_ready_iff,

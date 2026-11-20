@@ -1510,16 +1510,13 @@ def cmdLog (dirOverride : Option String) (idTok : Option String) (limit : Nat)
   let untilGiven := untilC.isSome
   let v ← loadView dirOverride skipBad
   let notes ← cleanReadNotes v
-  -- the injected UTC offset is needed only to resolve a bare-date bound to local
-  -- start-of-day; read it (best-effort) only when a bound is in fact a bare date
-  let isBareDate (o : Option String) : Bool :=
-    (o.map (fun s => (Time.parseCivilDate? s.trimAscii.toString).isSome)).getD false
-  let offset : Int ← if isBareDate since || isBareDate untilC then
-      liftSys (fun e => .mk' .internal s!"timezone read failed: {e}") localOffsetMinutes
-    else pure 0
-  -- resolve each bound by shape (cursor vs duration/date/timestamp vs `all`)
-  let sinceBound ← MonadExcept.ofExcept (parseLogBound "since" v.now offset (since.getD ""))
-  let untilBound ← MonadExcept.ofExcept (parseLogBound "until" v.now offset (untilC.getD ""))
+  let offsetFor (arg : Option String) : TlM Int := do
+    match arg.bind (fun s => Time.parseCivilDate? s.trimAscii.toString) with
+    | some (year, month, day) =>
+      liftSys (fun e => .mk' .internal s!"timezone read failed: {e}") (localOffsetMinutes year month day)
+    | none => pure 0
+  let sinceBound ← MonadExcept.ofExcept (parseLogBound "since" v.now (← offsetFor since) (since.getD ""))
+  let untilBound ← MonadExcept.ofExcept (parseLogBound "until" v.now (← offsetFor untilC) (untilC.getD ""))
   let visible ← match idTok with
     | none => pure v.loaded.ops
     | some tok =>
@@ -2044,10 +2041,10 @@ def cmdDefer (dirOverride : Option String) (tok : String)
       if let some ms := Time.parseOffsetDateTime? u then
         pure (DeferTarget.abs ms)
       else do
-        let off ← liftSys (fun e => .mk' .internal s!"timezone read failed: {e}") localOffsetMinutes
-        match Time.parseUntilInstant? off u with
-        | some ms => pure (DeferTarget.abs ms)
-        | none => throw (deferUntilHelp u)
+        let some (year, month, day) := Time.parseCivilDate? u | throw (deferUntilHelp u)
+        let off ← liftSys (fun e => .mk' .internal s!"timezone read failed: {e}")
+          (localOffsetMinutes year month day)
+        pure (DeferTarget.abs (Time.startOfDayUtcMs off year month day))
     | none, some f => do
       match Time.parseDurationMs? f with
       | some 0 => throw (.mk' .usage s!"--for needs a positive duration, not zero (got '{f}')")
@@ -3098,13 +3095,12 @@ def initTarget (dirOverride : Option String) : TlM (System.FilePath × List Stri
 
 def cmdInit (dirOverride : Option String) (stealth : Bool) : TlM CmdOut := do
   let (target, note) ← initTarget dirOverride
-  let created ← initAt target
+  let created ← initAt target stealth
   let dirs := Dirs.ofStatePath target.toString
   let replica ← loadReplica dirs
   -- stealth (ADR-0001 §7): mark at *creation* so sharing stays disabled. The mode
   -- is fixed at creation — `--stealth` does not retroactively convert an existing
   -- repo, and a plain re-init never un-stealths. `stealthy` is the resulting state.
-  if stealth && created.isSome then withStoreLock dirs .mutation (markStealth dirs)
   let stealthy ← isStealth dirs
   let stealthNote : List String :=
     if stealthy then
@@ -3154,43 +3150,46 @@ def cmdInit (dirOverride : Option String) (stealth : Bool) : TlM CmdOut := do
     catch _ => pure ([] : List String))
   return { data, human, notes := note ++ stealthNote ++ pointerNote ++ autosyncNote ++ gitFloorNote }
 
-/-- Read the import input: a single JSONL file, or a directory of `*.jsonl`
-    (sorted by name, unioned). Returns the non-blank lines (ADR-0005). -/
-def readImportLines (path : String) : TlM (List (String × String)) := do
+/-- Read one inventory of regular JSONL files. Budget the bytes from the
+    open descriptors, including data added after the directory was listed. -/
+def readImportLines (path : String) (limit : Option Nat := none)
+    (beforeRead : IO Unit := pure ()) : TlM (List (String × String)) := do
   let fp := System.FilePath.mk path
-  let md ← liftSys (fun e => .mk' .notFound s!"cannot read import path '{path}': {e}") fp.metadata
-  let fileContents : List (String × String) ← match md.type with
-    | .dir =>
-      let entries ← liftSys (fun e => .mk' .internal s!"{e}") fp.readDir
-      let files := (entries.toList.filter (·.fileName.endsWith ".jsonl")).map (·.path)
-      let sorted := files.mergeSort (fun a b => decide (a.toString ≤ b.toString))
-      sorted.mapM (fun f => do
-        let c ← liftSys (fun e => .mk' .internal s!"reading {f}: {e}") (IO.FS.readFile f)
-        -- the file's *name*, not its absolute path: re-importing the same-named
-        -- file from any location stays byte-stable (ADR-0005 determinism)
-        pure ((f.fileName).getD f.toString, c))
-    | _ =>
-      let c ← liftSys (fun e => .mk' .internal s!"reading {path}: {e}") (IO.FS.readFile fp)
-      pure [((fp.fileName).getD path, c)]
-  -- (source-file, line) for every non-blank line — file provenance feeds the
-  -- deterministic (source-file, source-id) ordering + fingerprint (ADR-0005)
-  return fileContents.flatMap (fun (f, c) =>
+  let md ← liftSys (fun e => .mk' .notFound s!"cannot read import path '{path}': {e}") fp.symlinkMetadata
+  let files ← if md.type == .dir then do
+      let entries ← liftSys (mapSysError path) fp.readDir
+      pure ((entries.toList.filter (·.fileName.endsWith ".jsonl")).map (·.path)
+        |>.mergeSort (fun a b => a.toString ≤ b.toString))
+    else pure [fp]
+  liftM beforeRead
+  let mut total := 0
+  let mut content := []
+  for file in files do
+    let openError := fun e => match Sys.errnoOf e with
+      | some "EINVAL" | some "ELOOP" =>
+        .mk' .unsafePath s!"import requires regular files — replace {file} with a regular JSONL file"
+      | _ => mapSysError file.toString e
+    let fd ← liftSys openError (Sys.openImport file.toString)
+    let (data, size) ← try
+        let mut bytes := ByteArray.empty
+        let mut used := total
+        repeat
+          let count := (limit.map (fun cap => min 65536 (cap - used + 1))).getD 65536
+          let chunk ← liftSys (mapSysError file.toString) (Sys.readImport fd count.toUInt32)
+          if chunk.isEmpty then break
+          used := used + chunk.size
+          if limit.any (used > ·) then
+            throw (.mk' .forceRequired s!"import input exceeds the {limit.getD 0}-byte bound — pass --allow-large, or raise --max <bytes>, for a trusted local migration")
+          bytes := bytes ++ chunk
+        pure (bytes, used)
+      finally
+        liftSys (mapSysError file.toString) (Sys.close fd)
+    total := size
+    let some input := String.fromUTF8? data
+      | throw (.mk' .malformedLine s!"import file {file} is not UTF-8 — convert it to UTF-8 and retry")
+    content := ((file.fileName).getD file.toString, input) :: content
+  return content.reverse.flatMap (fun (f, c) =>
     (c.splitOn "\n").filterMap (fun l => if l.trimAscii.toString.isEmpty then none else some (f, l)))
-
-/-- The import input's total byte size from file *metadata* — no content is read,
-    so the resource bound (ADR-0005) is enforced before a huge/hostile input is
-    loaded into memory. A directory sums its `*.jsonl` files. -/
-def importInputBytes (path : String) : TlM Nat := do
-  let fp := System.FilePath.mk path
-  let md ← liftSys (fun e => .mk' .notFound s!"cannot read import path '{path}': {e}") fp.metadata
-  match md.type with
-  | .dir =>
-    let entries ← liftSys (fun e => .mk' .internal s!"{e}") fp.readDir
-    let files := (entries.toList.filter (·.fileName.endsWith ".jsonl")).map (·.path)
-    files.foldlM (fun acc f => do
-      let m ← liftSys (fun e => .mk' .internal s!"reading {f}: {e}") f.metadata
-      pure (acc + m.byteSize.toNat)) 0
-  | _ => pure md.byteSize.toNat
 
 /-- Whether the repo already holds task state: any non-empty local segment, or a
     present `refs/tl/log` (the `--force` gate's "non-empty op-log", ADR-0005). The
@@ -3213,12 +3212,7 @@ def cmdImport (dirOverride : Option String) (path : String) (sourceTagArg : Opti
     | throw (.mk' .usage "choose a --source tag without a colon; source record IDs may contain colons")
   let opts : Tl.Import.ImportOptions :=
     { sourceTag := tag, force, allowLarge, maxBytes := maxArg.getD 5000000 }
-  -- resource-bounds gate from file metadata, BEFORE reading any content into
-  -- memory (so a huge/hostile input is refused without loading it; ADR-0005)
-  let inputBytes ← importInputBytes path
-  if inputBytes > opts.maxBytes && !allowLarge then
-    throw (.mk' .forceRequired s!"import input is {inputBytes} bytes, over the {opts.maxBytes}-byte bound — pass --allow-large, or raise --max <bytes>, for a trusted local migration")
-  let fileLines ← readImportLines path
+  let fileLines ← readImportLines path (if allowLarge then none else some opts.maxBytes)
   -- parse every line; fail-closed on a malformed line or a duplicate source id.
   -- `seen` is a set (O(1)); buildSeed re-sorts, so the cons order is irrelevant.
   let mut records : List (String × Tl.Import.ImportRecord) := []
@@ -3246,12 +3240,11 @@ def cmdImport (dirOverride : Option String) (path : String) (sourceTagArg : Opti
   let (target, initNotes) ← initTarget dirOverride
   let _ ← initAt target
   let d := Dirs.ofStatePath target.toString
-  -- the --force gate (distinct from the bounds gate): refuse to double-seed
-  if (← logIsNonEmpty d) && !force then
-    throw (.mk' .forceRequired "this repo already holds task state (a local segment or refs/tl/log) — `import` refuses to double-seed; pass --force to append the import as a fresh seed")
   let bytes := String.join (result.lines.map (· ++ "\n"))
   withStoreLock d .refresh fun refresh =>
-    withStoreLock d .mutation fun mutation =>
+    withStoreLock d .mutation fun mutation => do
+      if !force && (← logIsNonEmpty d) then
+        throw (.mk' .forceRequired "this repo already holds task state (a local segment or refs/tl/log) — `import` refuses to double-seed; pass --force to append the import as a fresh seed")
       Tl.Sync.installSeedSegment d refresh mutation result.segmentReplica bytes.toUTF8
   let notes := result.disclosures ++ initNotes
   let data := Json.mkObj

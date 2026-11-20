@@ -259,17 +259,17 @@ def unclaimedSources (root : System.FilePath) (layout : AuditLayout) : IO (Array
     ((∅ : Std.HashSet String).insert lakeConfigurationSource)
   let skipped := (#[".git", ".lake"] : Array String).foldl (·.insert ·) (∅ : Std.HashSet String)
   let mut unclaimed := #[]
+  for source in layout.rootSources do
+    let regular ← try
+        pure ((← (root / source.path).symlinkMetadata).type == .file)
+      catch _ => pure false
+    unless regular do unclaimed := unclaimed.push source.path
   let entries := (← root.readDir).qsort fun left right => left.fileName < right.fileName
   for entry in entries do
     let name := entry.fileName
-    if skipped.contains name || claimedDirs.contains name then continue
+    if skipped.contains name || claimedDirs.contains name || claimedFiles.contains name then continue
     let metadata ← entry.path.symlinkMetadata
-    if claimedFiles.contains name then
-      -- Claimed root modules do not pass through `modulesUnder`; validate their
-      -- placement here so `Tl.lean`, `Main.lean`, and `Tests.lean` cannot be
-      -- symbolic links while nested `.lean` links are refused.
-      if metadata.type != .file then unclaimed := unclaimed.push name
-    else if metadata.type == .symlink then
+    if metadata.type == .symlink then
       -- Nothing can be inventoried through a directory/`.lean` link
       -- (`modulesUnder` refuses them), so a link that may reach Lean sources
       -- counts as unclaimed. The extension check is independent of resolution:

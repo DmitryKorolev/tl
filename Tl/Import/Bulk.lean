@@ -325,12 +325,45 @@ structure ImportResult where
   opCount : Nat
   disclosures : List String
 
-/-- Dedup `(key, value)` pairs by key, keeping the first occurrence (so the
-    derived `ext:`/`import:source`/`duplicate-of` keys win over a colliding user
-    meta key), then key-sort for a canonical, input-order-independent log. -/
-private def dedupByKey (kvs : List (String × Option String)) : List (String × Option String) :=
-  (kvs.foldl (fun acc (k, v) => if acc.any (·.1 == k) then acc else acc ++ [(k, v)]) [])
-    |>.mergeSort (fun a b => decide (a.1 ≤ b.1))
+private def reservedMetadata (tag : SourceTag) (r : ImportRecord) : List (String × String) :=
+  [(s!"ext:{tag}", r.sourceId), ("import:source", tag)] ++
+    (r.duplicateOf.toList.map fun d => ("duplicate-of", importIssueId tag d))
+
+/-- Structured metadata wins over the same key in the source's metadata map. -/
+def seedMetadata (tag : SourceTag) (r : ImportRecord) : List (String × Option String) :=
+  let reserved := reservedMetadata tag r
+  let ordinary := r.metaKv.foldr (fun (key, val) (index : Std.HashMap String String) =>
+    index.insert key val) {}
+  let keys := (reserved.map Prod.fst ++ ordinary.keys.filter (fun key => (reserved.lookup key).isNone)).mergeSort (· ≤ ·)
+  keys.map fun key => (key, (reserved.lookup key).or ordinary[key]?)
+
+private theorem lookup_mapped_keys (key : String) (keys : List String)
+    (value : String → Option String) (present : key ∈ keys) :
+    (keys.map fun k => (k, value k)).lookup key = some (value key) := by
+  induction keys with
+  | nil => exact False.elim (List.not_mem_nil present)
+  | cons k ks ih =>
+    by_cases eq : key = k
+    · subst k
+      exact List.lookup_cons_self
+    · have miss : (key == k) = false := beq_eq_false_iff_ne.mpr eq
+      simp only [List.map_cons, List.lookup_cons, miss]
+      exact ih ((List.mem_cons.mp present).resolve_left eq)
+
+theorem seedMetadata_lookup_reserved (tag : SourceTag) (r : ImportRecord) (key value : String)
+    (reserved : (reservedMetadata tag r).lookup key = some value) :
+    (seedMetadata tag r).lookup key = some (some value) := by
+  obtain ⟨before, after, split, _⟩ := List.lookup_eq_some_iff.mp reserved
+  have mem : (key, value) ∈ reservedMetadata tag r := by
+    rw [split]
+    exact List.mem_append_right _ List.mem_cons_self
+  have keyMem : key ∈ (reservedMetadata tag r).map Prod.fst := List.mem_map.mpr ⟨_, mem, rfl⟩
+  unfold seedMetadata
+  rw [lookup_mapped_keys]
+  · rw [reserved]
+    rfl
+  · exact (List.mergeSort_perm _ _).mem_iff.mpr
+      (List.mem_append_left _ keyMem)
 
 /-- Build the seed op-log for parsed records (ADR-0005 §seed op-log). Records are
     ordered by source id (the stable ordinal for fallback timestamps); ids,
@@ -388,10 +421,7 @@ def buildSeed (opts : ImportOptions) (records : List (String × ImportRecord))
         deferUntil := r.deferUntil.map some }
     let createOp := parsedLine (.create id createWrites) (stamp "create" (packHlc createMs 0)) actor
     -- meta: source ref + import marker + explicit/unknown meta + duplicate-of
-    let metaPairs := dedupByKey
-      ([(s!"ext:{tag}", some r.sourceId), ("import:source", some tag)]
-       ++ r.metaKv.map (fun (k, v) => (k, some v))
-       ++ (match r.duplicateOf with | some d => [("duplicate-of", some (idOf d))] | none => []))
+    let metaPairs := seedMetadata tag r
     let metaOps := metaPairs.map (fun (k, v) =>
       parsedLine (.metaSet id k v) (stamp s!"meta:{k}" (packHlc createMs 0)) actor)
     -- disclose the assignee edge cases rather than silently dropping/inventing one

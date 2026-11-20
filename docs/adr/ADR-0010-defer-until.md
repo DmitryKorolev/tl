@@ -42,9 +42,9 @@ passes; `deferred` is a derived view, not a stored status.
   (one normalization to a UTC instant on write), not a kernel one, so `Ready.lean`
   depends only on the ordering. The input grammar, shared with the
   `tl log --since/--until` time selectors (ADR-0025):
-  - `--until <YYYY-MM-DD>` is local start-of-day, resolved with an *injected* UTC
-    offset (threaded like the injected `now`, so parsing stays deterministic across
-    machines and tests) — the one deliberate local-time use in an otherwise
+  - `--until <YYYY-MM-DD>` is local start-of-day, resolved with the zone rules for
+    the requested civil date. A fixed `TL_UTC_OFFSET` can be injected when
+    deterministic resolution across machines is needed — the one deliberate local-time use in an otherwise
     UTC-pure system (cf. the UTC skew window, ADR-0007);
   - `--until <datetime>` requires an explicit `Z` or `±HH:MM` offset — a bare
     datetime is a usage error — and is normalized to the canonical UTC instant;

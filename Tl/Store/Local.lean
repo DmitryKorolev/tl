@@ -22,6 +22,7 @@ import Tl.Clock.Hlc
 import Tl.Clock.Replica
 import Tl.Format.Crockford
 import Std.Time
+import Tl.Format.Time
 
 namespace Tl.Store
 
@@ -35,21 +36,23 @@ def nowMs : IO Nat := do
   let ms := t.toMillisecondsSinceUnixEpoch.toInt
   return (max ms 0).toNat
 
-/-- The system's current local UTC offset in minutes (local = UTC + offset),
+/-- The requested civil date's local UTC offset in minutes (local = UTC + offset),
     used only to resolve a bare `--until <date>` to *local* start-of-day — the
     one deliberate local-time use in an otherwise UTC-pure system (ADR-0010).
     `TL_UTC_OFFSET` (signed minutes) overrides, making the date path
     deterministic for tests and pinnable for a fixed-offset deployment.
     Best-effort: an absent/unreadable timezone database (or unparsable override)
     falls back to `0` (UTC) rather than failing the command. -/
-def localOffsetMinutes : IO Int := do
+def localOffsetMinutes (year month day : Nat) : IO Int := do
   match ← IO.getEnv "TL_UTC_OFFSET" with
   | some raw => return (raw.trimAscii.toString.toInt?.getD 0)
   | none =>
     match ← (do
-      let tm ← Std.Time.Timestamp.now
+      let midnight := Tl.Format.Time.startOfDayUtcMs 0 year month day
+      let tm := Std.Time.Timestamp.ofMillisecondsSinceUnixEpoch (.ofInt midnight)
+      let wall := Std.Time.PlainDateTime.ofWallTime (tm.toWallTime .zero)
       let rules ← Std.Time.Database.defaultGetLocalZoneRules
-      pure ((Std.Time.DateTime.ofTimestamp tm rules).offset.second.val / 60)).toBaseIO with
+      pure ((Std.Time.DateTime.ofPlainDateTime wall rules).offset.second.val / 60)).toBaseIO with
     | .ok m => return m
     | .error _ => return 0
 
