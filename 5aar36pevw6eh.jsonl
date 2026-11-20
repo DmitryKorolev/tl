@@ -584,6 +584,7 @@
 {"v":1,"op":"close","hlc":"01a1fa1bc2260000","replica":"5aar36pevw6eh","nonce":"1c480n01rt5bm7cgfag85vsqf4","actor":"tl-dev","closeResolution":"done","id":"atr2k6g695jftyjf","status":"done"}
 {"v":1,"op":"close","hlc":"01a1fa1bc6030000","replica":"5aar36pevw6eh","nonce":"23fsf5wnh8wk3esgt7j2w4pjg1","actor":"tl-dev","closeResolution":"done","id":"wcxhf91rhfjvs77n","status":"done"}
 {"v":1,"op":"close","hlc":"01a1fa1bc99b0000","replica":"5aar36pevw6eh","nonce":"1ytr7t38grv8ejjvkka98kg1wc","actor":"tl-dev","closeResolution":"done","id":"a7bqh0rbvvphex75","status":"done"}
+{"v":1,"op":"close","hlc":"01a1fa1bcd3b0000","replica":"5aar36pevw6eh","nonce":"1k62s9qzf21fmckxma7cq53137","actor":"tl-dev","closeResolution":"done","id":"25hdyf1qmtevnz45","status":"done"}
 {"v":1,"op":"create","hlc":"019eb6a1b8f30000","replica":"5aar36pevw6eh","nonce":"6m9kh1rjpz8awwmv3sy7yvp6m2","actor":"tl-dev","id":"jfjg3dbpmwhh402k","title":"Agent surface: discovery pointer + the skill"}
 {"v":1,"op":"create","hlc":"019eb6a1b9340000","replica":"5aar36pevw6eh","nonce":"14g76g9p1fpq49x97w84t8v83e","actor":"tl-dev","id":"smqcm27sh44v5315","title":"Free verbs: reopen, stats, log"}
 {"v":1,"op":"create","hlc":"019eb6a1b95f0000","replica":"5aar36pevw6eh","nonce":"1kg4hhc7m0emygqe46m5rmy84w","actor":"tl-dev","id":"ns9kxht0j57tf37t","title":"Sharing: refs/tl/log sync transport"}
