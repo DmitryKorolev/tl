@@ -3062,6 +3062,20 @@ private def tapPublishFloorTests (drive : CommandDriver) (label : String := "at 
      "--signer", fixture.signerPath, "--signing-key", fixture.keyPath]
   let remoteFormula ← Release.succeeded "git" #["-C", remote, "show", "main:Formula/tl.rb"]
   let written ← System.FilePath.pathExists (clone ++ "/Formula/tl.rb")
+  let manifest ← IO.FS.readFile manifestPath
+  let .ok digest ← Digester.resolve | throw (IO.userError "fixture requires a SHA-256 tool")
+  let .ok sums ← digest.digest (dist / "SHA256SUMS").toString
+    | throw (IO.userError "fixture could not digest SHA256SUMS")
+  let formula := okOr "<the fixture stopped rendering>" (do
+    let description ← ManifestDescription.parse "m" manifest
+    Homebrew.renderCovering description.distributedTargets (Homebrew.specOf description sums))
+  IO.FS.writeFile (clone ++ "/Formula/tl.rb") formula
+  gitFixture clone ["add", "Formula/tl.rb"]
+  gitFixture clone ["commit", "-qm", "publish through a capable checkout"]
+  gitFixture clone ["push", "--quiet", "origin", "HEAD:main"]
+  let (noopStatus, noopOut, noopErr) ← drive "homebrew-publish"
+    ["--dist", dist.toString, "--manifest", manifestPath, "--tap", clone,
+     "--signer", fixture.signerPath, "--signing-key", fixture.keyPath ++ ".absent"]
   IO.FS.removeDirAll base
   return [
     checkEq s!"homebrew-publish {label}: a git that cannot SSH-sign is refused" status 1,
@@ -3069,6 +3083,8 @@ private def tapPublishFloorTests (drive : CommandDriver) (label : String := "at 
       (expected.all (contains err ·)) err,
     check s!"homebrew-publish {label}: nothing was written"
       (!written) "the formula was written before the refusal",
+    check s!"homebrew-publish {label}: an identical tap needs no signing capability or key"
+      (noopStatus == 0 && contains noopOut "nothing to push") noopErr,
     check s!"homebrew-publish {label}: the tap received nothing"
       remoteFormula.toOption.isNone "an unsigned formula reached the tap"]
 
@@ -3077,35 +3093,44 @@ private def tapPublishFloorTests (drive : CommandDriver) (label : String := "at 
     version, and otherwise defers to the real git. -/
 private def gitVersionGateTests : IO (List Outcome) := do
   let base ← IO.FS.createTempDir
-  let realGit := (← toolFixture "sh" ["-c", "command -v git"]).trimAscii.toString
+  let executable := (← toolFixture "sh" ["-c", "command -v git"]).trimAscii.toString
+  let spaceDir := base / "real git"
+  IO.FS.createDirAll spaceDir
+  let realGit := (spaceDir / "git").toString
+  let _ ← toolFixture "ln" ["-s", executable, realGit]
   let path := (← IO.getEnv "PATH").getD ""
   let reporting (name reply : String) : IO CommandDriver := do
     let dir := base / name
     IO.FS.createDirAll dir
     IO.FS.writeFile (dir / "git")
-      s!"#!/bin/sh\nif [ \"$1\" = version ]; then echo '{reply}'; exit 0; fi\nexec {realGit} \"$@\"\n"
+      s!"#!/bin/sh\nif [ \"$1\" = version ]; then echo '{reply}'; exit 0; fi\nexec \"$RELEASE_TEST_REAL_GIT\" \"$@\"\n"
     let _ ← toolFixture "chmod" ["755", (dir / "git").toString]
-    return commandWithEnv #[("PATH", some s!"{dir}:{path}")]
+    return commandWithEnv #[("PATH", some s!"{dir}:{path}"), ("RELEASE_TEST_REAL_GIT", some realGit)]
   let older ← tapPublishFloorTests (← reporting "older" "git version 2.33.9") "under git 2.33"
     ["cannot sign a commit with an SSH key", "git 2.33", "2.34 or newer"]
   let garbled ← tapPublishFloorTests (← reporting "garbled" "git version banana") "under an unreadable git version"
     ["does not read as a version", "2.34 or newer"]
   -- Git 2.19 to 2.33 with an operator configuration naming `gpg.format=ssh`:
   -- the commands that read signing configuration exit with git's own error.
-  -- The version refusal must come first, or that error is all the operator sees.
+  -- Shield these reads so an identical tap can return without a signing key.
   let rejectingDir := base / "rejecting"
   IO.FS.createDirAll rejectingDir
   IO.FS.writeFile (rejectingDir / "git")
     ("#!/bin/sh\nif [ \"$1\" = version ]; then echo 'git version 2.29.0'; exit 0; fi\n" ++
-     "for arg in \"$@\"; do case \"$arg\" in show|log|diff) " ++
+     "for arg in \"$@\"; do [ \"$arg\" = gpg.format=openpgp ] && break; case \"$arg\" in show|log) " ++
      "echo 'error: unsupported value for gpg.format: ssh' >&2; exit 128 ;; esac; done\n" ++
-     s!"exec {realGit} \"$@\"\n")
+     "exec \"$RELEASE_TEST_REAL_GIT\" \"$@\"\n")
   let _ ← toolFixture "chmod" ["755", (rejectingDir / "git").toString]
-  let rejecting ← tapPublishFloorTests (commandWithEnv #[("PATH", some s!"{rejectingDir}:{path}")])
+  let rejecting ← tapPublishFloorTests (commandWithEnv #[("PATH", some s!"{rejectingDir}:{path}"), ("RELEASE_TEST_REAL_GIT", some realGit)])
     "under git 2.29 with gpg.format=ssh configured"
     ["cannot sign a commit with an SSH key", "git 2.29", "2.34 or newer"]
+  let floor ← if ← hostSignsWithSsh then pure [] else do
+    let config := base / "floor.gitconfig"
+    IO.FS.writeFile config "[gpg]\n\tformat = ssh\n[log]\n\tshowSignature = true\n"
+    tapPublishFloorTests (commandWithEnv #[("GIT_CONFIG_GLOBAL", some config.toString)])
+      "with a real floor git and global SSH signing format"
   IO.FS.removeDirAll base
-  return older ++ garbled ++ rejecting
+  return older ++ garbled ++ rejecting ++ floor
 
 set_option maxRecDepth 4096 in
 private def tapPublishTests (drive : CommandDriver := runCommand) : IO (List Outcome) := do
@@ -3227,7 +3252,8 @@ private def tapPublishTests (drive : CommandDriver := runCommand) : IO (List Out
   gitFixture decoy ["symbolic-ref", "HEAD", "refs/heads/main"]
   let diverted := (base / "diverted").toString
   gitFixture base.toString ["clone", "--quiet", "--", remotePath, diverted]
-  gitFixture diverted ["config", "remote.origin.pushurl", decoy]
+  gitFixture diverted ["config", "--add", "remote.origin.pushurl", remotePath]
+  gitFixture diverted ["config", "--add", "remote.origin.pushurl", decoy]
   let (divertedStatus, _, divertedErr) ← runCommand "homebrew-publish"
     (["--dist", dist.toString, "--manifest", manifestPath, "--tap", diverted] ++ signing)
   let decoyGot ← Release.succeeded "git" #["-C", decoy, "show", "main:Formula/tl.rb"]
@@ -3417,6 +3443,7 @@ private def tapPublishTests (drive : CommandDriver := runCommand) : IO (List Out
   IO.FS.writeFile (firstTap ++ "/README.md") "unsigned first history\n"
   gitFixture firstTap ["add", "-A"]
   gitFixture firstTap ["commit", "-q", "--no-verify", "-m", "unsigned seed"]
+  gitFixture firstTap ["push", "--quiet", "origin", "HEAD:refs/heads/release/main"]
   let firstBefore ← toolFixture "git" ["-C", firstTap, "rev-parse", "HEAD"]
   let (firstBranchStatus, _, firstBranchErr) ← runCommand "homebrew-publish"
     (["--dist", dist.toString, "--manifest", manifestPath, "--tap", firstTap] ++ signing)
@@ -3425,6 +3452,22 @@ private def tapPublishTests (drive : CommandDriver := runCommand) : IO (List Out
   -- (f) A push that failed after a signed commit, then the retry. The remote
   -- refuses the first push with a hook; the retry stages nothing and commits
   -- nothing, and must push the signed commit it finds rather than a second one.
+  let (_, renameTap) ← sideTap "renamed-formula"
+  gitFixture renameTap ["config", "diff.renames", "true"]
+  gitFixture renameTap ["mv", "README.md", "Formula/tl.rb"]
+  gitFixture renameTap ["commit", "-qm", "rename into formula"]
+  let (renameStatus, _, renameErr) ← runCommand "homebrew-publish"
+    (["--dist", dist.toString, "--manifest", manifestPath, "--tap", renameTap] ++ signing)
+  let (multiRemote, multiTap) ← sideTap "multiple-destinations"
+  let mirrorOwner := base / "mirror" / "Owner"
+  IO.FS.createDirAll mirrorOwner
+  let mirror := (mirrorOwner / "homebrew-tap.git").toString
+  gitFixture base.toString ["clone", "--bare", "--quiet", multiRemote, mirror]
+  gitFixture multiTap ["config", "--add", "remote.origin.pushurl", multiRemote]
+  gitFixture multiTap ["config", "--add", "remote.origin.pushurl", mirror]
+  let (multiStatus, _, multiErr) ← runCommand "homebrew-publish"
+    (["--dist", dist.toString, "--manifest", manifestPath, "--tap", multiTap] ++ signing)
+  let mirrorFormula ← Release.succeeded "git" #["-C", mirror, "cat-file", "blob", "main:Formula/tl.rb"]
   let (rejectingRemote, rejectingTap) ← sideTap "rejecting"
   let hook := rejectingRemote ++ "/hooks/pre-receive"
   IO.FS.writeFile hook "#!/bin/sh\necho 'rejected by the fixture' >&2\nexit 1\n"
@@ -3434,6 +3477,8 @@ private def tapPublishTests (drive : CommandDriver := runCommand) : IO (List Out
     (["--dist", dist.toString, "--manifest", manifestPath, "--tap", rejectingTap] ++ signing)
   let rejectedAfter ← commitCount rejectingTap
   IO.FS.removeFile hook
+  gitFixture rejectingTap ["config", "log.showSignature", "true"]
+  gitFixture rejectingTap ["config", "diff.renames", "true"]
   let (retryStatus, retryOut, retryErr) ← runCommand "homebrew-publish"
     (["--dist", dist.toString, "--manifest", manifestPath, "--tap", rejectingTap] ++ signing)
   let retryAfter ← commitCount rejectingTap
@@ -3478,6 +3523,10 @@ private def tapPublishTests (drive : CommandDriver := runCommand) : IO (List Out
     (["--dist", dist.toString, "--manifest", manifestPath] ++ signing)
   IO.FS.removeDirAll base
   return [
+    check "homebrew-publish: a rename onto the formula names the deleted source path"
+      (renameStatus == 1 && contains renameErr "README.md") renameErr,
+    check "homebrew-publish: both matching push destinations receive the formula"
+      (multiStatus == 0 && (mirrorFormula.toOption.map (·.stdout)) == some expected) multiErr,
     check "homebrew-publish: a prerelease is an outcome, not a failure" (preStatus == 0) preErr,
     check "homebrew-publish: it says the tap keeps the formula it has"
       (contains preOut "prerelease" && contains preOut "carries one formula") preOut,
@@ -7162,7 +7211,7 @@ private def gitRoutingTests : IO (List Outcome) := do
   let ambientHome := base / "ambient-home"
   IO.FS.createDirAll ambientHome
   IO.FS.writeFile (ambientHome / ".gitconfig")
-    "[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = /nonexistent/ambient-key\n\tname = ambient\n\temail = ambient@example.test\n"
+    "[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n[log]\n\tshowSignature = true\n[diff]\n\trenames = true\n[color]\n\tui = always\n[format]\n\tpretty = oneline\n[user]\n\tsigningkey = /nonexistent/ambient-key\n\tname = ambient\n\temail = ambient@example.test\n"
   let ambient := #[("HOME", some ambientHome.toString),
     ("GIT_AUTHOR_NAME", some "ambient"), ("GIT_AUTHOR_EMAIL", some "ambient@example.test"),
     ("GIT_COMMITTER_NAME", some "ambient"), ("GIT_COMMITTER_EMAIL", some "ambient@example.test")]

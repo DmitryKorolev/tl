@@ -287,7 +287,9 @@ gates and requires its separate packaging environment (ADR-0026).
   the push would publish is verified against an allowed-signers file holding
   only the recorded key, which stops a retry from pushing an unsigned commit an
   earlier run left behind. A prerelease, and a tap that already carries the
-  formula, publish nothing and need no key.
+  formula, publish nothing and need no signing-capable Git or key. The publisher
+  validates every effective push URL and checks each destination for the published
+  commit. Destinations must agree on the branch tip before publication.
   The signature is enforced at that pre-push check and nowhere else. Homebrew
   does not verify tap commit signatures. A GitHub "require signed commits" rule
   accepts any signature GitHub can verify, not this signer in particular, so

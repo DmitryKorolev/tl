@@ -820,8 +820,12 @@ private def publishArgs (options : Options) : Except String PublishArgs := do
     name the remote it could not reach. GitHub Actions masks the secret it
     interpolated into that url, and that masking is what covers the passed-through
     case; it is a platform property rather than one this command establishes. -/
+private def tapReadArgs (tap : String) (args : List String) : Array String :=
+  (["-C", tap, "-c", "log.showSignature=false", "-c", "gpg.format=openpgp",
+    "-c", "diff.renames=false", "-c", "color.ui=never", "-c", "core.quotePath=true"] ++ args).toArray
+
 private def gitRaw (tap : String) (args : List String) : Decision String := do
-  let output ← ofIO (succeededGit ((["-C", tap] ++ args).toArray))
+  let output ← ofIO (succeededGit (tapReadArgs tap args))
   return output.stdout
 
 private def gitIn (tap : String) (args : List String) : Decision String := do
@@ -837,7 +841,7 @@ private def gitIn (tap : String) (args : List String) : Decision String := do
     decision is the remote comparison above it. -/
 private def somethingStaged (tap : String) : Decision Bool := do
   let outcome ← ofIO (do return .ok (← Release.runGit
-    #["-C", tap, "diff", "--cached", "--quiet", "--", tapFormulaRelative]))
+    (tapReadArgs tap ["diff", "--cached", "--quiet", "--", tapFormulaRelative])))
   match outcome with
   | .completed output =>
       if output.exitCode == 0 then return false
@@ -857,7 +861,7 @@ private def somethingStaged (tap : String) : Decision Bool := do
     message is written here. -/
 private def currentBranch (tap : String) : Decision String := do
   let outcome ← ofIO (do
-    return .ok (← Release.runGit #["-C", tap, "symbolic-ref", "--quiet", "--short", "HEAD"]))
+    return .ok (← Release.runGit (tapReadArgs tap ["symbolic-ref", "--quiet", "--short", "HEAD"])))
   match outcome with
   | .completed output =>
       let name := output.stdout.trimAscii.toString
@@ -865,6 +869,24 @@ private def currentBranch (tap : String) : Decision String := do
       else
         decline s!"the checkout at {tap} is not on a branch, so there is no branch for this release to publish to. Clone the tap rather than checking out a commit from it."
   | outcome => decline (outcome.failureMessage.getD "git could not be run")
+
+private def parseRemoteHead (branch output : String) : Option String :=
+  let ref := "refs/heads/" ++ branch
+  (output.splitOn "\n").findSome? fun line =>
+    match line.splitOn "\t" with
+    | [oid, name] => if name == ref then some oid else none
+    | _ => none
+
+/-- Use the already-expanded push URL without applying Git URL rewrites twice. -/
+private def pushDestinationHead (tap destination branch : String) : Decision (Option String) := do
+  let alias := "tl-homebrew-readback:"
+  let args := tapReadArgs tap ["-c", s!"url.{destination}.insteadOf={alias}",
+    "ls-remote", "--heads", "--", alias, "refs/heads/" ++ branch]
+  match ← ofIO (do return .ok (← Release.runGit args)) with
+  | .completed output =>
+    if output.exitCode == 0 then return parseRemoteHead branch output.stdout
+    else decline "could not read a Homebrew push destination — check the configured push URLs and read access"
+  | _ => decline "could not run git to read a Homebrew push destination — check Git and retry"
 
 /-- What the remote's published branch holds, and whether it is there at all.
 
@@ -875,9 +897,8 @@ private def currentBranch (tap : String) : Decision String := do
     case where what this command pushes is not confined by the tap's own
     history. -/
 private structure RemoteBranch where
-  /-- Whether `origin` carries the branch. False makes `FETCH_HEAD` meaningless:
-      nothing was fetched, so nothing below may diff against it. -/
-  present : Bool
+  /-- Immutable snapshot of the published branch, when present. -/
+  tip : Option String
   /-- The formula that branch carries, when it carries one. -/
   formula : Option String
 
@@ -890,16 +911,18 @@ private def remoteBranch (tapPath branch : String) : Decision RemoteBranch := do
   -- Does the branch exist there at all? A tap that has just been created has no
   -- branches, and a first publication creates one; asking the remote is also
   -- what establishes it can be reached before a byte is written.
-  let heads ← gitIn tapPath ["ls-remote", "--heads", "origin", branch]
-  if heads.isEmpty then return { present := false, formula := none }
-  let _ ← gitIn tapPath ["fetch", "--quiet", "origin", branch]
+  let heads ← gitRaw tapPath ["ls-remote", "--heads", "origin", "refs/heads/" ++ branch]
+  if (parseRemoteHead branch heads).isNone then
+    return { tip := none, formula := none }
+  let _ ← gitIn tapPath ["fetch", "--quiet", "origin", "refs/heads/" ++ branch]
   -- `ls-tree` rather than `show`, so "the branch does not carry this file" is
   -- an empty answer instead of a non-zero status this would have to tell apart
   -- from a repository it could not read.
-  let entry ← gitIn tapPath ["ls-tree", "FETCH_HEAD", "--", tapFormulaRelative]
-  if entry.isEmpty then return { present := true, formula := none }
-  return { present := true
-           formula := some (← gitRaw tapPath ["show", s!"FETCH_HEAD:{tapFormulaRelative}"]) }
+  let tip ← gitIn tapPath ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]
+  let entry ← gitIn tapPath ["ls-tree", tip, "--", tapFormulaRelative]
+  if entry.isEmpty then return { tip := some tip, formula := none }
+  return { tip := some tip
+           formula := some (← gitRaw tapPath ["cat-file", "blob", s!"{tip}:{tapFormulaRelative}"]) }
 
 /-- The paths a `-z` listing named.
 
@@ -912,6 +935,14 @@ private def remoteBranch (tapPath branch : String) : Decision RemoteBranch := do
     NUL-separated output is the one spelling git never rewrites. -/
 private def namedPaths (listing : String) : List String :=
   (listing.splitOn "\x00").filter (· != "")
+
+def beyondFormulaPaths (carried touched : String) : List String :=
+  ((namedPaths carried ++ namedPaths touched).filter (· != tapFormulaRelative)).eraseDups
+
+theorem mem_beyondFormulaPaths (carried touched path : String) :
+    path ∈ beyondFormulaPaths carried touched ↔
+      (path ∈ namedPaths carried ∨ path ∈ namedPaths touched) ∧ path ≠ tapFormulaRelative := by
+  simp only [beyondFormulaPaths, List.mem_eraseDups, List.mem_filter, List.mem_append, bne_iff_ne]
 
 /-- Everything the push would carry into the tap beyond the branch it read.
 
@@ -937,19 +968,18 @@ private def namedPaths (listing : String) : List String :=
     with the push. What is being kept out of the tap is content, and a message
     on an empty commit is the one carrier that is not content — worth knowing
     before reading a green run as "nothing but the formula moved". -/
-private def wouldPublishBeyondFormula (tapPath : String) (branch : RemoteBranch) :
+private def wouldPublishBeyondFormula (tapPath : String) (base : Option String) (head : String) :
     Decision (List String) := do
-  if !branch.present then return []
-  let carried ← gitRaw tapPath ["diff", "--name-only", "-z", "FETCH_HEAD", "HEAD"]
-  let touched ← gitRaw tapPath ["log", "--format=", "--name-only", "-z", "FETCH_HEAD..HEAD"]
-  let named := namedPaths carried ++ namedPaths touched
-  return (named.filter (· != tapFormulaRelative)).eraseDups
+  let some base := base | return []
+  let carried ← gitRaw tapPath ["diff", "--no-renames", "--name-only", "-z", base, head]
+  let touched ← gitRaw tapPath ["log", "--no-renames", "--format=", "--name-only", "-z", base ++ ".." ++ head]
+  return beyondFormulaPaths carried touched
 
 /-- Whether the checkout has any commit. A tap cloned before its first commit
     has none, and `git log HEAD` would fail rather than list nothing. -/
 private def headExists (tap : String) : Decision Bool := do
   let outcome ← ofIO (do return .ok (← Release.runGit
-    #["-C", tap, "rev-parse", "--verify", "--quiet", "HEAD"]))
+    (tapReadArgs tap ["rev-parse", "--verify", "--quiet", "HEAD"])))
   match outcome with
   | .completed output => return output.exitCode == 0
   | outcome => decline (outcome.failureMessage.getD "git could not be run")
@@ -972,12 +1002,6 @@ private def publishDecision (args : PublishArgs) : Decision String := do
   -- refusal: nothing went wrong, this release does not update the tap.
   if !description.homebrew.push then
     return s!"{description.tag} is a prerelease, so {description.homebrew.tap} keeps the formula it has — a tap carries one formula, and `brew install tl` resolves to whatever is in it"
-  -- A git that cannot sign makes every later step pointless, and is refused
-  -- before the first command against the tap. Between 2.19 and 2.33 git knows
-  -- `gpg.format` but not `ssh`, so an operator configuration naming it makes
-  -- `show`, `log` and `diff` exit before the signer is ever prepared, and that
-  -- error would replace the refusal that says which git is needed.
-  TapSigning.requireSigningGit
   -- Both urls, and before anything else about the checkout: which repository
   -- this would publish into does not depend on the checkout having commits, and
   -- an empty tap is a legitimate first publication. They can differ, and only
@@ -985,10 +1009,11 @@ private def publishDecision (args : PublishArgs) : Decision String := do
   -- fetch url for pushes, so checking only `get-url` would read the state of one
   -- repository and publish into another, reporting the one it had read.
   let fetchUrl ← gitIn args.tapPath ["remote", "get-url", "origin"]
-  let pushUrl ← gitIn args.tapPath ["remote", "get-url", "--push", "origin"]
+  let pushOutput ← gitIn args.tapPath ["remote", "get-url", "--push", "--all", "origin"]
+  let pushUrls := pushOutput.splitOn "\n"
   if !tapRemoteAccepts description.homebrew.tap fetchUrl then
     decline s!"the checkout at {args.tapPath} fetches 'origin' from something that does not name {description.homebrew.tap}, which is the tap this release's manifest describes. Its url is deliberately not repeated here because a release job's remote carries the publication credential. Clone the tap the manifest names, or find out why this job was pointed somewhere else."
-  if !tapRemoteAccepts description.homebrew.tap pushUrl then
+  if !pushUrls.all (tapRemoteAccepts description.homebrew.tap) then
     decline s!"the checkout at {args.tapPath} pushes 'origin' to something that does not name {description.homebrew.tap}, even though it fetches from the tap. That is what `remote.origin.pushurl` does, and it means this run would read one repository's formula and publish into another. The urls are not repeated here because a release job's remote carries the publication credential."
   let branch ← currentBranch args.tapPath
   let formulaDirectory := args.tapPath ++ "/Formula"
@@ -996,15 +1021,20 @@ private def publishDecision (args : PublishArgs) : Decision String := do
   if !formulaDirectoryExists then
     decline s!"{formulaDirectory} is not a directory. A Homebrew tap keeps its formulae under Formula/, and creating it here would mean this command deciding the shape of a repository it is only supposed to update. Create it in the tap and commit it once."
   let published ← remoteBranch args.tapPath branch
+  let base := published.tip
+  for destination in pushUrls.eraseDups do
+    if (← pushDestinationHead args.tapPath destination branch) != base then
+      decline "a Homebrew push destination has a different branch tip from the fetch remote — reconcile the tap destinations before publishing"
   let state := tapDisposition formula published.formula
   -- Idempotence, over the remote. A retried job reaches this and stops because
   -- the *tap* already has the formula, not because this checkout does.
   if state == .identical then
     return s!"{description.homebrew.tap} already carries the formula for {description.tag} on {branch}; nothing to push"
+  TapSigning.requireSigningGit
   -- Before the dry run as well as before the write, so a rehearsal answers the
   -- question a rehearsal is for: whether running this for real would publish
   -- only the formula.
-  let strangers ← wouldPublishBeyondFormula args.tapPath published
+  let strangers ← wouldPublishBeyondFormula args.tapPath base "HEAD"
   if !strangers.isEmpty then
     decline s!"the checkout at {args.tapPath} is ahead of {branch} on {description.homebrew.tap} by changes to {String.intercalate ", " strangers}, and pushing this release's formula would publish those too — a push sends the branch, not the file this command wrote. The tap is what `brew install tl` resolves through, so this would be published rather than kept locally. Clone the tap fresh and re-run; if those changes belong in the tap, push them deliberately first."
   -- The signer is checked before the dry run as well, for the same reason:
@@ -1015,14 +1045,14 @@ private def publishDecision (args : PublishArgs) : Decision String := do
     let signer := prepared.signer
     -- Everything the push would publish: what the branch lacks, or the whole
     -- history when the push creates the branch.
-    let range := if published.present then "FETCH_HEAD..HEAD" else "HEAD"
+    let range := (base.map (· ++ "..HEAD")).getD "HEAD"
     -- A commit already in the checkout travels with the push whether or not this
     -- run commits. The retry after a failed push is the case that matters: it
     -- stages nothing and commits nothing, so a check made only at commit time
     -- would push whatever the earlier run left.
     if ← headExists args.tapPath then
       TapSigning.verifyRange args.tapPath prepared range
-        s!"The push would publish {if published.present then "these commits" else "this history"} to {description.homebrew.tap}, and every commit published there must be signed by the release signer in {args.signerPath}. Nothing was written or pushed. Clone the tap fresh and re-run; this publication then makes its own signed commit."
+        s!"The push would publish {if published.tip.isSome then "these commits" else "this history"} to {description.homebrew.tap}, and every commit published there must be signed by the release signer in {args.signerPath}. Nothing was written or pushed. Clone the tap fresh and re-run; this publication then makes its own signed commit."
     if args.dryRun then
       return s!"{state.describe}, and this release would replace it with the formula for {description.tag}, signed by {signer.email} — not written, --dry-run"
     let path ← ofExcept (Write.OutputPath.parse "the tap formula" tapFormulaRelative)
@@ -1052,7 +1082,10 @@ private def publishDecision (args : PublishArgs) : Decision String := do
     -- Resolve the outgoing tip once. A concurrent change to the local branch
     -- after verification must not replace the commit this command publishes.
     let outgoing ← gitIn args.tapPath ["rev-parse", "--verify", "HEAD^{commit}"]
-    let outgoingRange := if published.present then s!"FETCH_HEAD..{outgoing}" else outgoing
+    let outgoingPaths ← wouldPublishBeyondFormula args.tapPath base outgoing
+    unless outgoingPaths.isEmpty do
+      decline s!"the outgoing commit carries changes outside the formula: {String.intercalate ", " outgoingPaths}. Clone the tap fresh and retry."
+    let outgoingRange := (base.map (fun tip => tip ++ ".." ++ outgoing)).getD outgoing
     TapSigning.verifyRange args.tapPath prepared outgoingRange
       s!"Every commit published to {description.homebrew.tap} must be signed by the release signer in {args.signerPath}, and this one was not, so nothing was pushed. Clone the tap fresh and re-run."
     -- Named explicitly. A bare `git push` consults `branch.<name>.remote` and
@@ -1062,9 +1095,9 @@ private def publishDecision (args : PublishArgs) : Decision String := do
     -- And read back. "Pushed" is a claim about the remote, and the only evidence
     -- for it is the remote: a push that reported success while the ref did not
     -- move is exactly the outcome this command exists to make impossible.
-    let landed ← remoteBranch args.tapPath branch
-    if tapDisposition formula landed.formula != .identical then
-      decline s!"the push to {description.homebrew.tap} reported success and {branch} there does not carry this release's formula. Nothing about the tap can be assumed from here; look at the branch before re-running."
+    for destination in pushUrls.eraseDups do
+      if (← pushDestinationHead args.tapPath destination branch) != some outgoing then
+        decline s!"the push to {description.homebrew.tap} reported success but a push destination does not carry the published commit on {branch}. Check the push destinations and branch before re-running."
     return disclosing
       s!"pushed the formula for {description.tag} to {description.homebrew.tap} on {branch}, signed by {signer.email}, and read it back ({state.describe})"
       disclosure
