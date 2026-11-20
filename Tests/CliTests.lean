@@ -6846,11 +6846,13 @@ private def cliReviewRegressionTests : IO (List Outcome) := do
     let mut created := 0
     let mut replicas : Std.HashSet String := {}
     let mut initOk := true
+    let mut initReplies := []
     for child in inits do
       let code ← child.wait
       let reply := (Json.parse (← child.stdout.readToEnd)).toOption.getD .null
       let data := (jGet reply "data").getD .null
       initOk := initOk && code == 0
+      initReplies := reply.compress :: initReplies
       if jBool data "created" == some true then created := created + 1
       if let some id := jStr data "replica" then replicas := replicas.insert id
     let mut imports := #[]
@@ -6921,7 +6923,8 @@ private def cliReviewRegressionTests : IO (List Outcome) := do
       check "import rejects growth after the inventory" (hasCode grow .forceRequired),
       check "import refuses a symbolic link" (hasCode linked .unsafePath),
       check "import refuses a FIFO without blocking" (hasCode piped .unsafePath),
-      check "parallel initializers publish one replica identity" (initOk && created == 1 && replicas.size == 1),
+      check "parallel initializers publish one replica identity" (initOk && created == 1 && replicas.size == 1)
+        (String.intercalate "\n" initReplies),
       check "parallel imports admit exactly one unforced seed" (imported == 1 && refused == 7),
       check "forced re-import preserves additional complete segment lines"
         (forced.isOk && preserves == seed ++ extra),

@@ -26,9 +26,21 @@ private def acquireLock (d : Dirs) (timeoutMs : Nat := defaultLockTimeoutMs)
     (materialization : Bool := false) : TlM UInt32 := do
   let rel := if materialization then d.relLocal ++ "/refresh.lock" else d.relLock
   let purpose := if materialization then "refresh" else "mutation"
-  let fd ← liftSys (mapSysError rel)
-    (Sys.openNoFollow d.base rel (Sys.flagCreate ||| Sys.flagWrite))
   let attempts := timeoutMs / lockPollMs + 1
+  -- On macOS, simultaneous O_CREAT opens can transiently report ENOENT while
+  -- another process is creating the lock file. Retry within the poll budget.
+  let rec openLock : Nat → TlM (UInt32 × Nat)
+    | 0 => throw (.mk' .internal s!"lock path {rel} disappeared — recreate the state directory and retry")
+    | n + 1 => do
+      let flags := Sys.flagCreate ||| Sys.flagWrite
+      match ← (Sys.openNoFollow d.base rel flags).toBaseIO with
+      | .ok fd => return (fd, n + 1)
+      | .error err =>
+        if n > 0 && Sys.errnoOf err == some "ENOENT" then
+          liftSys (mapSysError rel) (IO.sleep lockPollMs.toUInt32)
+          openLock n
+        else throw (mapSysError rel err)
+  let (fd, polls) ← openLock attempts
   let rec loop : Nat → TlM UInt32
     | 0 => do
       throw { code := .lockBusy
@@ -45,7 +57,7 @@ private def acquireLock (d : Dirs) (timeoutMs : Nat := defaultLockTimeoutMs)
         liftSys (fun e => .mk' .internal s!"{e}") (IO.sleep lockPollMs.toUInt32)
         loop n
   -- close the fd on every non-success exit (timeout or an unexpected errno)
-  try loop attempts
+  try loop polls
   catch e =>
     let _ ← (Sys.close fd).toBaseIO
     throw e
