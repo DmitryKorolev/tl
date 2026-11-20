@@ -3125,9 +3125,10 @@ private def gitVersionGateTests : IO (List Outcome) := do
     "under git 2.29 with gpg.format=ssh configured"
     ["cannot sign a commit with an SSH key", "git 2.29", "2.34 or newer"]
   let floor ← if ← hostSignsWithSsh then pure [] else do
-    let config := base / "floor.gitconfig"
-    IO.FS.writeFile config "[gpg]\n\tformat = ssh\n[log]\n\tshowSignature = true\n"
-    tapPublishFloorTests (commandWithEnv #[("GIT_CONFIG_GLOBAL", some config.toString)])
+    let floorHome := base / "floor-home"
+    IO.FS.createDirAll floorHome
+    IO.FS.writeFile (floorHome / ".gitconfig") "[gpg]\n\tformat = ssh\n[log]\n\tshowSignature = true\n"
+    tapPublishFloorTests (commandWithEnv #[("HOME", some floorHome.toString)])
       "with a real floor git and global SSH signing format"
   IO.FS.removeDirAll base
   return older ++ garbled ++ rejecting ++ floor

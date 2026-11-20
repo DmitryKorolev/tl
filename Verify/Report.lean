@@ -131,9 +131,9 @@ def AuditedReports.errors (reports : AuditedReports) : Array String :=
 
 def unclaimedSourceError? (unclaimed : Array String) : Option String :=
   if unclaimed.isEmpty then none else
-    some s!"trust verification: {unclaimed.size} Lean source location(s) belong to no audited scope:\n\
+    some s!"trust verification: {unclaimed.size} Lean source location(s) belong to no audited scope or are missing or invalid registered roots:\n\
       {summarize (unclaimed.map fun name => s!"  {name}")}\n\
-      Move regular sources under an audited directory (Tl/, Tests/, Verify/, VerifyFixture/, scripts/, release/), register an in-tree location with its owning typed source scope in Verify/Environment.lean, or replace a symbolic-link source location with regular in-tree files; a source no scope loads is built but never inspected, and a linked directory cannot be audited without following paths outside the checkout."
+      Restore missing registered roots as regular files. Move loose sources under an audited directory (Tl/, Tests/, Verify/, VerifyFixture/, scripts/, release/), register an in-tree location with its owning typed source scope in Verify/Environment.lean, or replace a symbolic-link source location with regular in-tree files; a source no scope loads is built but never inspected, and a linked directory cannot be audited without following paths outside the checkout."
 
 /-- Every class of evidence required for the worker's final verdict. New audit
     classes must become fields here, so the final decision cannot forget to

@@ -6896,6 +6896,18 @@ private def cliReviewRegressionTests : IO (List Outcome) := do
     let conflict ← checkMeta "conflict" ("tl-" ++ target)
     let agreement ← checkMeta "agreement" ("tl-" ++ target)
     let raw ← checkMeta "raw" "literal"
+    let segmentRoot := dirs / "log"
+    let segments ← segmentRoot.readDir
+    let mut seedPath := none
+    for entry in segments do
+      let content ← IO.FS.readFile entry.path
+      if content.contains "\"actor\":\"import\"" then seedPath := some entry.path
+    let some segment := seedPath | throw (IO.userError "fixture requires one imported segment")
+    let seed ← IO.FS.readBinFile segment
+    let extra := "extra complete line\n".toUTF8
+    IO.FS.writeBinFile segment (seed ++ extra)
+    let forced ← run' ["import", file.toString, "--force", "--dir", dirs.toString]
+    let preserves ← IO.FS.readBinFile segment
     let stealth := root / "stealth"
     let d := Dirs.ofStatePath stealth.toString
     let failure ← (Tl.Cli.initAt stealth true (throw (.mk' .internal "injected mint failure"))).run
@@ -6911,6 +6923,8 @@ private def cliReviewRegressionTests : IO (List Outcome) := do
       check "import refuses a FIFO without blocking" (hasCode piped .unsafePath),
       check "parallel initializers publish one replica identity" (initOk && created == 1 && replicas.size == 1),
       check "parallel imports admit exactly one unforced seed" (imported == 1 && refused == 7),
+      check "forced re-import preserves additional complete segment lines"
+        (forced.isOk && preserves == seed ++ extra),
       check "an interrupted stealth init preserves local-only mode on retry"
         (hasCode failure .internal && interrupted.toOption == some (true, true) &&
           retry.toOption.any Option.isSome && stillStealth.toOption == some true)]

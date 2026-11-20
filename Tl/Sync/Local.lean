@@ -111,10 +111,15 @@ private def writeForeignSegment (d : Dirs) (_held : RefreshLock d) (replicaId : 
 
 /-- Install a seed under both locks: refresh excludes a foreign rewrite and mutation
     serializes the install with changes to the worktree's authoritative state. -/
-def installSeedSegment (d : Dirs) (refresh : RefreshLock d) (_mutation : MutationLock d)
+def installSeedSegment (d : Dirs) (refresh : RefreshLock d) (mutation : MutationLock d)
     (replicaId : String) (bytes : ByteArray)
-    (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit :=
-  writeForeignSegment d refresh replicaId bytes syncMechanism
+    (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit := do
+  let old ← readSegment d replicaId
+  if old.isEmpty then writeForeignSegment d refresh replicaId bytes syncMechanism
+  else if old != bytes then
+    let missing := recoveryDelta (completeLines old) (completeLines bytes)
+    unless missing.isEmpty do
+      appendSegmentRawLocked d mutation replicaId missing old syncMechanism
 
 inductive SegmentAction where
   | recover | replace | keep

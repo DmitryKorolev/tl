@@ -167,12 +167,13 @@ Two separate explicit gates, never conflated — one flag must not bypass both:
   (local `.tl/log/` segments or a `refs/tl/log` ref, local or remote, even when
   `.tl/` is freshly created or absent) is refused by default; `import` errors
   rather than double-seed live state. `--force` proceeds, appending the seed ops
-  as a fresh import. Same explicit-over-silent stance as `init` (ADR-0012).
+  as a fresh import. A repeated seed preserves any additional complete lines
+  already in its segment.
 - **`--allow-large` / `--max <bytes>` — bounds override.** A hostile or
   accidentally-enormous source is bounded before any op is emitted, along two
   independent axes:
   - **The byte bounds**, sized by `--max` (default 5 MB): the *total input*
-    (from file metadata, before any content is read) and the *derived seed
+    (read from a single inventory of regular files up to the remaining byte budget) and the *derived seed
     op-log* (bounded at 4× the total-input bound — the importer amplifies the
     input into per-field ops), plus a pre-parse *per-line* cap so a pathological
     line cannot drive the JSON parser unbounded. Raising `--max` lifts these

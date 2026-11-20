@@ -405,9 +405,7 @@ def storeSyncPolicyTests : IO (List Outcome) := do
      check "storage sync: a refused foreign-segment sync removes its temp file"
       foreignTemps.isEmpty s!"temps={foreignTemps}"]
 
-  -- A directory at the target name makes the final rename fail after the temp
-  -- was fully written and synced. This is distinct from the barrier refusal
-  -- above and pins cleanup on the other post-open failure exit.
+  -- An existing directory at the seed path must be refused.
   let (rootRename, dRename) ← mkProject
   let renameId := "2zzzzzzzzzzzz"
   let renameTarget := rootRename / ".tl" / "log" / (renameId ++ ".jsonl")
@@ -417,9 +415,9 @@ def storeSyncPolicyTests : IO (List Outcome) := do
       Tl.Sync.installSeedSegment dRename refresh held renameId "bytes\n".toUTF8 ordinary)
   let renameTemps ← tempNames (rootRename / ".tl" / "log")
   outcomes := outcomes ++
-    [check "storage sync: foreign-segment rename failure is propagated"
+    [check "storage sync: a directory cannot serve as a seed segment"
       (match renameResult with | .error _ => true | .ok _ => false),
-     check "storage sync: a failed foreign-segment rename removes its temp file"
+     check "storage sync: refusal of a directory leaves no temp file"
       renameTemps.isEmpty s!"temps={renameTemps}"]
 
   return outcomes
