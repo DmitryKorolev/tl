@@ -52,9 +52,59 @@ structure ImportRecord where
   /-- The raw source line, hashed into the source fingerprint. -/
   raw : String := ""
 
+/-- A source namespace ends at the first colon in the stable import hash input. -/
+abbrev SourceTag := { s : String // ':' ∉ s.toList }
+
+namespace SourceTag
+
+def defaultTag : SourceTag := ⟨"import", by decide⟩
+
+def parse? (s : String) : Option SourceTag :=
+  if h : ':' ∉ s.toList then some ⟨s, h⟩ else none
+
+def encode (tag : SourceTag) (payload : String) : String := tag.val ++ ":" ++ payload
+
+/-- Decode the namespace, leaving every subsequent delimiter in the payload. -/
+private def split (input : String) : Option (String × String) := do
+  let before := fun c : Char => c != ':'
+  let _ :: suffix := input.toList.dropWhile before | none
+  return (String.ofList (input.toList.takeWhile before), String.ofList suffix)
+
+private theorem split_encode (tag : SourceTag) (payload : String) :
+    split (encode tag payload) = some (tag.val, payload) := by
+  have clean (c : Char) (hc : c ∈ tag.val.toList) : (c != ':') = true := by
+    apply bne_iff_ne.mpr
+    intro eq
+    exact tag.property (eq ▸ hc)
+  simp only [split, encode, String.toList_append, List.append_assoc]
+  change (do
+    let _ :: suffix := (tag.val.toList ++ ':' :: payload.toList).dropWhile (· != ':') | none
+    return (String.ofList ((tag.val.toList ++ ':' :: payload.toList).takeWhile (· != ':')),
+      String.ofList suffix)) = _
+  rw [List.dropWhile_append_of_pos clean, List.takeWhile_append_of_pos clean]
+  simp only [List.dropWhile_cons, List.takeWhile_cons, bne_self_eq_false, Bool.false_eq_true,
+    ↓reduceIte, List.append_nil, String.ofList_toList, pure]
+
+def decode (input : String) : Option (SourceTag × String) := do
+  let (name, payload) ← split input
+  let tag ← parse? name
+  return (tag, payload)
+
+theorem decode_encode (tag : SourceTag) (payload : String) :
+    decode (encode tag payload) = some (tag, payload) := by
+  rw [decode, split_encode]
+  have parsed : parse? tag.val = some tag := by
+    unfold parse?
+    simp only [dite_eq_left tag.property]
+  change (parse? tag.val).bind (fun t => some (t, payload)) = _
+  rw [parsed]
+  rfl
+
+end SourceTag
+
 /-- Import controls (ADR-0005 §two distinct safety gates). -/
 structure ImportOptions where
-  sourceTag : String := "import"
+  sourceTag : SourceTag := SourceTag.defaultTag
   force : Bool := false
   allowLarge : Bool := false
   maxBytes : Nat := 5000000
@@ -71,19 +121,41 @@ private def leftBitsNat (preimage : String) (nBytes : Nat) : Nat :=
 /-- The deterministic seed id: `crockford32(SHA-256("import:" ++ tag ++ ":" ++
     srcId))[0..80 bits]`, 16 chars (ADR-0005). The one documented exception to
     the random-triple id derivation. -/
-def importIssueId (tag srcId : String) : String :=
-  toCrockford (leftBitsNat s!"import:{tag}:{srcId}" 10) 16
+def importIssueId (tag : SourceTag) (srcId : String) : String :=
+  toCrockford (leftBitsNat ("import:" ++ tag.encode srcId) 10) 16
 
 /-- The deterministic import replica id: 64 bits over `tag` + the source
     fingerprint, the same 13-char form as a live replica (ADR-0005). -/
-def importReplicaId (tag fingerprint : String) : String :=
-  toCrockford (leftBitsNat s!"import-replica:{tag}:{fingerprint}" 8) 13
+def importReplicaId (tag : SourceTag) (fingerprint : String) : String :=
+  toCrockford (leftBitsNat ("import-replica:" ++ tag.encode fingerprint) 8) 13
+
+/-- The last field always holds the fixed-width ID of the record being seeded. -/
+private def noncePayload (srcId role target : String) : String :=
+  srcId ++ ":" ++ role ++ ":" ++ target
+
+/-- For production targets, even colons inside both source IDs and roles are
+    unambiguous provided the two records have distinct issue IDs when distinct.
+    This is precisely the existing truncated-digest collision assumption. -/
+theorem noncePayload_injective (tag : SourceTag) (a b x y : String)
+    (distinct : importIssueId tag a = importIssueId tag b → a = b)
+    (same : noncePayload a x (importIssueId tag a) = noncePayload b y (importIssueId tag b)) :
+    a = b ∧ x = y := by
+  have chars := congrArg String.toList same
+  simp only [noncePayload, String.toList_append] at chars
+  have width : (importIssueId tag a).toList.length = (importIssueId tag b).toList.length := by
+    simp only [importIssueId, toCrockford, String.toList_ofList, List.length_map,
+      List.length_reverse, List.length_range]
+  obtain ⟨leading, target⟩ := List.append_inj' chars width
+  have ab := distinct (String.toList_inj.mp target)
+  subst b
+  have pair := List.append_cancel_right leading
+  exact ⟨rfl, String.toList_inj.mp (List.append_cancel_left pair)⟩
 
 /-- The deterministic per-op nonce (128 bits) — keyed on the op role + target so
     every seed op's `(replica, hlc, nonce)` is distinct and byte-stable across
     re-imports (ADR-0005). -/
-def importNonce (tag srcId role target : String) : Nat :=
-  leftBitsNat s!"import-nonce:{tag}:{srcId}:{role}:{target}" 16
+def importNonce (tag : SourceTag) (srcId role target : String) : Nat :=
+  leftBitsNat ("import-nonce:" ++ tag.encode (noncePayload srcId role target)) 16
 
 /-- `2000-01-01T00:00:00Z` in epoch ms — the fixed fallback base for a
     missing/invalid timestamp, plus one ms per stable ordinal (ADR-0005). -/
@@ -609,10 +681,10 @@ def checkBounds (opts : ImportOptions) (records : List (String × ImportRecord))
           limit := Bounds.metaKeyBytes,
           detail := s!"the derived meta key 'ext:<source>' is {tagKey.utf8ByteSize} bytes (max {Bounds.metaKeyBytes})" }]
      else []) ++
-    (if opts.sourceTag.utf8ByteSize > Bounds.metaValueBytes then
-       [{ record := "(--source)", field := "sourceTag", actual := opts.sourceTag.utf8ByteSize,
+    (if opts.sourceTag.val.utf8ByteSize > Bounds.metaValueBytes then
+       [{ record := "(--source)", field := "sourceTag", actual := opts.sourceTag.val.utf8ByteSize,
           limit := Bounds.metaValueBytes,
-          detail := s!"the --source tag (stored as the 'import:source' value) is {opts.sourceTag.utf8ByteSize} bytes (max {Bounds.metaValueBytes})" }]
+          detail := s!"the --source tag (stored as the 'import:source' value) is {opts.sourceTag.val.utf8ByteSize} bytes (max {Bounds.metaValueBytes})" }]
      else [])
   let violations := recs.flatMap recordViolations ++ depthVs ++ tagVs
   let cycleDisc : List String :=

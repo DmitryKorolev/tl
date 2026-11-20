@@ -325,8 +325,9 @@ Tl/Store/               -- I/O shell: local persistence (tested)
                         --   corrupt-replica/corrupt-clock fail-closed with the
                         --   remove-and-rerun fix; saturation = corrupt-clock
                         --   reason:"saturated" (ADR-0007)
-  Lock.lean             --   the mutation lock (bounded lock-busy poll) and the
-                        --   locked critical section `transact`: acquire → load
+  HeldLock.lean         --   bounded flock acquisition and bracketed release. Tokens
+                        --   identify both the state directory and the lock kind.
+  Lock.lean             --   the locked critical section `transact`: acquire → load
                         --   replica → materialize through the fold cache
                         --   (ADR-0022; a refused own segment fails the write) → read+advance the HLC (the absent-clock
                         --   arm reseeds from max(all-segments line max, now)

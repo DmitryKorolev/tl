@@ -303,3 +303,11 @@ reports a degraded refresh and folds its disk view. Same-replica recovery takes
 the mutation lock inside the materialization lock. Ordinary transactions
 release the mutation lock before local sync. Remote network calls run outside
 both locks.
+
+
+When a restored worktree lacks its replica identity, refresh preserves existing
+segments. It records the shared tip only when every received complete line is
+accounted for. Both reads and explicit sync disclose an incomplete refresh.
+Run `tl init` to establish a new identity, then `tl sync` to reconcile the
+preserved segments. Doctor checks the current shared tip while the replica identity is absent,
+including when a marker from an earlier refresh is still present.

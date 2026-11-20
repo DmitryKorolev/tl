@@ -1132,14 +1132,13 @@ def syncFetchIsolationTests : IO (List Outcome) := do
 def syncRecoveryTests : IO (List Outcome) := do
   let d ← gitRepo
   let rid := "0123456789abc"
+  let plant (rel content : String) : TlM Unit := liftM (IO.FS.writeFile (d.absOf rel) content)
   let result ← runTl do
     liftSys (fun e => .mk' .internal (toString e)) (Sys.mkdirNoFollow d.base d.relLocal)
-    writeLocalFile d d.relReplica (rid ++ "\n")
-    appendSegmentRawLocked d rid ["old".toUTF8] .empty
+    plant d.relReplica (rid ++ "\n")
+    withStoreLock d .mutation fun held => appendSegmentRawLocked d held rid ["old".toUTF8] .empty
     let changed ← recoverOwnSegment d rid "old\npeer\n".toUTF8 (beforeLock := do
-      let fd ← acquireLock d
-      try appendSegmentRawLocked d rid ["concurrent".toUTF8, "peer".toUTF8] .empty
-      finally releaseLock fd)
+      withStoreLock d .mutation fun held => appendSegmentRawLocked d held rid ["concurrent".toUTF8, "peer".toUTF8] .empty)
     let bytes ← readSegment d rid
     let untouched ← recoverOwnSegment d rid "peer\n".toUTF8 (beforeLock :=
       throw (.mk' .internal "a no-op must not take the recovery lock"))
@@ -1153,26 +1152,23 @@ def syncRecoveryTests : IO (List Outcome) := do
       (recovered && (← readSegment d rid) == bytes ++ raw)]
     let before := (← readSegment d rid)
     let mismatch : Except Tl.Error Bool ← (recoverOwnSegment d rid "later\n".toUTF8
-      (beforeLock := writeLocalFile d d.relReplica "0123456789abd\n")).run
+      (beforeLock := plant d.relReplica "0123456789abd\n")).run
     rows := rows ++ [check "identity change under the recovery lock refuses without appending"
       ((match mismatch with | .error _ => true | .ok _ => false)
         && (← readSegment d rid) == before)]
-    writeLocalFile d d.relReplica (rid ++ "\n")
-    let held ← acquireLock d
-    let busy : Except Tl.Error Bool ← (recoverOwnSegment d rid "later\n".toUTF8
-      (timeoutMs := 0)).run
-    releaseLock held
+    plant d.relReplica (rid ++ "\n")
+    let busy : Except Tl.Error Bool ← withStoreLock d .mutation fun _ =>
+      (recoverOwnSegment d rid "later\n".toUTF8 (timeoutMs := 0)).run
     rows := rows ++ [check "recovery honors lock contention and changes no bytes"
       ((match busy with | .error e => e.code == .lockBusy | .ok _ => false)
         && (← readSegment d rid) == before)]
     let failed : Except Tl.Error Bool ← (recoverOwnSegment d rid "later\n".toUTF8
       (syncMechanism := fun _ => throw (IO.userError "injected barrier failure"))).run
-    let released ← acquireLock d 0
-    releaseLock released
+    withStoreLock d .mutation (timeoutMs := 0) fun _ => pure ()
     rows := rows ++ [check "recovery reports a failed durability barrier and releases the lock"
       (match failed with | .error _ => true | .ok _ => false)]
     -- A crash fragment is trimmed using the same discipline as a local write.
-    appendSegmentRawLocked d rid [] .empty
+    withStoreLock d .mutation fun held => appendSegmentRawLocked d held rid [] .empty
     liftSys (fun e => .mk' .internal (toString e)) do
       Sys.withFd d.base (d.relSegment rid) Sys.flagAppend fun fd =>
         Sys.writeAll fd "tail".toUTF8
@@ -1181,16 +1177,17 @@ def syncRecoveryTests : IO (List Outcome) := do
     rows := rows ++ [check "recovery trims a torn tail before appending"
       (closed && (← readSegment d rid) == oldTail.extract 0 (oldTail.size - 4) ++ "final\n".toUTF8)]
     -- Markers from the old recovery semantics cannot suppress a first read.
-    writeLocalFile d d.relRefMark "old-tip\n"
-    writeLocalFile d d.relSyncPub "old-tip 3 5\n"
+    plant d.relRefMark "2 old-tip\n"
+    plant d.relSyncPub "old-tip 3 5\n"
     rows := rows ++ [check "legacy sync markers force recovery after upgrade"
       ((← loadRefMark d).isNone && (← loadSyncPub d).isNone)]
-    writeLocalFile d d.relRefMark "2 too many fields\n"
-    writeLocalFile d d.relSyncPub "2 tip invalid 5\n"
+    plant d.relRefMark "3 too many fields\n"
+    plant d.relSyncPub "2 tip invalid 5\n"
     rows := rows ++ [check "malformed current markers force reconciliation"
       ((← loadRefMark d).isNone && (← loadSyncPub d).isNone)]
-    storeRefMark d "new-tip"
-    storeSyncPub d "new-tip" before
+    withStoreLock d .refresh fun held => do
+      storeRefMark d held "new-tip"
+      storeSyncPub d held "new-tip" before
     rows := rows ++ [check "current sync markers round-trip their evidence"
       ((← loadRefMark d) == some "new-tip"
         && (← loadSyncPub d) == some ("new-tip", before.size, ByteArray.hash before))]

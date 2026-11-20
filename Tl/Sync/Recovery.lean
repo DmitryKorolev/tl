@@ -83,17 +83,14 @@ def recoverOwnSegment (d : Dirs) (own : String) (incoming : ByteArray)
   if (recoveryDelta (completeLines (← readSegment d own)) received).isEmpty then
     return false
   beforeLock
-  let fd ← acquireLock d timeoutMs
-  try
+  withStoreLock d .mutation (timeoutMs := timeoutMs) fun held => do
     let replica ← loadReplica d
     unless replica.map (·.id) == some own do
       throw (.mk' .internal "the replica identity changed during recovery — rerun `tl sync` with the current state directory")
     let current ← readSegment d own
     let delta := recoveryDelta (completeLines current) received
     if delta.isEmpty then return false
-    appendSegmentRawLocked d own delta current syncMechanism
+    appendSegmentRawLocked d held own delta current syncMechanism
     return true
-  finally
-    releaseLock fd
 
 end Tl.Sync

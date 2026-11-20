@@ -29,6 +29,16 @@ open Tl.Store
 open Tl.Format
 open Tl.Crdt (Stamp)
 
+-- These calls must fail to elaborate even before the shell touches a file.
+#guard_msgs (drop info) in
+#check_failure (fun (d : Dirs) => (mintReplica d : TlM Tl.Clock.Replica))
+#guard_msgs (drop info) in
+#check_failure (fun (d : Dirs) (lock : RefreshLock d) => markStealth d lock)
+#guard_msgs (drop info) in
+#check_failure (fun (a b : Dirs) (lock : MutationLock a) => mintReplica b lock)
+#guard_msgs (drop info) in
+#check_failure (fun (d : Dirs) => (⟨0⟩ : MutationLock d))
+
 private def fixedReplica : String := "0123456789abc"
 
 /-- A fresh project: `.tl/local` with a pinned replica id and a zero clock. -/
@@ -376,11 +386,12 @@ def storeSyncPolicyTests : IO (List Outcome) := do
      check "storage sync: a pre-rename clock refusal removes its temp file"
       localTemps.isEmpty s!"temps={localTemps}"]
 
-  -- The lock-free foreign-segment path uses the same cleanup rule.
+  -- The foreign-segment installation path uses the same cleanup rule.
   let (rootForeign, dForeign) ← mkProject
   let foreignId := "1zzzzzzzzzzzz"
-  let foreignResult ← runTl (Tl.Sync.writeForeignSegment dForeign foreignId "bytes\n".toUTF8
-    deviceError)
+  let foreignResult ← runTl (withStoreLock dForeign .refresh fun refresh =>
+    withStoreLock dForeign .mutation fun held =>
+      Tl.Sync.installSeedSegment dForeign refresh held foreignId "bytes\n".toUTF8 deviceError)
   let foreignTargetExists ← (rootForeign / ".tl" / "log" /
     (foreignId ++ ".jsonl")).pathExists
   let foreignTemps ← tempNames (rootForeign / ".tl" / "log")
@@ -401,8 +412,9 @@ def storeSyncPolicyTests : IO (List Outcome) := do
   let renameId := "2zzzzzzzzzzzz"
   let renameTarget := rootRename / ".tl" / "log" / (renameId ++ ".jsonl")
   IO.FS.createDirAll renameTarget
-  let renameResult ← runTl (Tl.Sync.writeForeignSegment dRename renameId
-    "bytes\n".toUTF8 ordinary)
+  let renameResult ← runTl (withStoreLock dRename .refresh fun refresh =>
+    withStoreLock dRename .mutation fun held =>
+      Tl.Sync.installSeedSegment dRename refresh held renameId "bytes\n".toUTF8 ordinary)
   let renameTemps ← tempNames (rootRename / ".tl" / "log")
   outcomes := outcomes ++
     [check "storage sync: foreign-segment rename failure is propagated"
@@ -476,7 +488,7 @@ def storeAdversityTests : IO (List Outcome) := do
   -- persistent failure would otherwise pile up one temp per attempt).
   IO.FS.createDirAll (root / ".tl" / "local" / "clock")
   IO.FS.writeFile (root / ".tl" / "local" / "clock" / "blocker") "x"
-  let wres ← runTl (writeLocalFile d d.relClock "0000000000000000\n")
+  let wres ← runTl (withStoreLock d .mutation fun held => persistClock d held .zero)
   let entries ← (root / ".tl" / "local").readDir
   let stranded := entries.filter (fun e => e.fileName.endsWith ".tmp")
   outcomes := outcomes ++ [

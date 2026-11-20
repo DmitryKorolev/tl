@@ -17,7 +17,7 @@ Replica minting draws 64 bits from the shim's OS CSPRNG (`Sys.entropy`) —
 closing the recorded `IO.rand` defect (ADR-0019); `Replica.valid` is the
 strengthened canonical check (exact width, canonical chars, 64-bit range).
 -/
-import Tl.Store.Paths
+import Tl.Store.HeldLock
 import Tl.Clock.Hlc
 import Tl.Clock.Replica
 import Tl.Format.Crockford
@@ -77,7 +77,7 @@ private def fileContents (d : Dirs) (rel : String) : TlM (Option String) := do
     microseconds earlier — a swapper would need mid-call write access to the
     already-validated tree. A `renameat`-based no-follow shim would close even that
     window (ADR-0015 §6); the residual is accepted as tiny. -/
-def writeLocalFile (d : Dirs) (rel : String) (content : String)
+private def writeLocalFile (d : Dirs) (rel : String) (content : String)
     (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit := do
   -- a per-call CSPRNG temp suffix so concurrent lock-free writers never collide
   -- on one `.tmp` inode (the read-time `ref-mark` refresh writes here without
@@ -113,6 +113,16 @@ def writeLocalFile (d : Dirs) (rel : String) (content : String)
     let _ ← (IO.FS.removeFile (d.absOf tmpRel)).toBaseIO
     throw (mapSysError rel e)
 
+/-- Named targets keep lock-free housekeeping writes away from authoritative files. -/
+def writePrimer (d : Dirs) (text : String) : TlM Unit :=
+  writeLocalFile d (d.tlRel ++ "/README.md") text
+
+def writeSelfIgnore (d : Dirs) (_held : MutationLock d) : TlM Unit :=
+  writeLocalFile d (d.tlRel ++ "/.gitignore") "*\n"
+
+def writeCacheContents (d : Dirs) (text : String) : TlM Unit :=
+  writeLocalFile d d.relCache text
+
 /-- Load `.tl/local/replica`. Absent → `none` (the write path auto-mints,
     ADR-0012); present but not a canonical 13-char id → `corrupt-replica`. -/
 def loadReplica (d : Dirs) : TlM (Option Replica) := do
@@ -128,7 +138,7 @@ def loadReplica (d : Dirs) : TlM (Option Replica) := do
     return some r
 
 /-- Mint a fresh replica id from 64 OS-CSPRNG bits and persist it. -/
-def mintReplica (d : Dirs) : TlM Replica := do
+def mintReplica (d : Dirs) (_held : MutationLock d) : TlM Replica := do
   let bytes ← liftSys (fun e => .mk' .internal s!"entropy unavailable: {e}") (Sys.entropy 8)
   unless bytes.size == 8 do
     throw (.mk' .internal
@@ -139,10 +149,10 @@ def mintReplica (d : Dirs) : TlM Replica := do
 
 /-- The write path's replica: load, or auto-mint when absent with state
     present (ADR-0012 — a byte-copied `.tl/` is a new replica). -/
-def loadOrMintReplica (d : Dirs) : TlM Replica := do
+def loadOrMintReplica (d : Dirs) (held : MutationLock d) : TlM Replica := do
   match ← loadReplica d with
   | some r => return r
-  | none => mintReplica d
+  | none => mintReplica d held
 
 /-- Load `.tl/local/clock`. Absent → `none` (the locked write path reseeds
     from the segments' max, ADR-0007); unreadable → `corrupt-clock` with the
@@ -161,7 +171,7 @@ def loadClock (d : Dirs) : TlM (Option Hlc) := do
 
 /-- Persist the clock (the *persist clock* step of the ADR-0015 §1 critical
     section — always after the appended records are fsynced). -/
-def persistClock (d : Dirs) (h : Hlc)
+def persistClock (d : Dirs) (_held : MutationLock d) (h : Hlc)
     (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit :=
   writeLocalFile d d.relClock (h.toHex ++ "\n") syncMechanism
 
@@ -169,21 +179,20 @@ def persistClock (d : Dirs) (h : Hlc)
     copy has already materialized siblings from. Absent (never refreshed) or
     unreadable → `none`, which makes the next read re-materialize — safe, since
     the materialized content is a pure function of the ref OID. -/
--- Version 2 invalidates markers written before same-replica recovery.
--- Both fast paths must run once after upgrade even if the ref has not moved.
+-- Version 3 invalidates refresh markers written for incomplete materializations.
 def loadRefMark (d : Dirs) : TlM (Option String) := do
   match ← fileContents d d.relRefMark with
   | some raw =>
     match raw.trimAscii.toString.splitOn " " with
-    | ["2", oid] => return some oid
+    | ["3", oid] => return some oid
     | _ => return none
   | none => return none
 
 /-- Record the ref OID just materialized (atomic-replace like the other
     `.tl/local` files). The caller decides whether a failure is fatal: a read
     treats it as best-effort, an explicit `sync` lets it surface. -/
-def storeRefMark (d : Dirs) (oid : String) : TlM Unit :=
-  writeLocalFile d d.relRefMark ("2 " ++ oid ++ "\n")
+def storeRefMark (d : Dirs) (_held : RefreshLock d) (oid : String) : TlM Unit :=
+  writeLocalFile d d.relRefMark ("3 " ++ oid ++ "\n")
 
 /-- The auto-sync publish marker `2 <tip> <ownLen> <ownHash>` (see `relSyncPub`):
     the ref OID our own segment is published into, with that segment's byte
@@ -203,7 +212,7 @@ def loadSyncPub (d : Dirs) : TlM (Option (String × Nat × UInt64)) := do
 /-- Record the publish marker (atomic-replace, best-effort like the ref-mark).
     Auto-publication compares the recorded tip and own-segment fingerprint.
     Explicit sync checks the foreign materialization regardless of this marker. -/
-def storeSyncPub (d : Dirs) (oid : String) (ownBytes : ByteArray) : TlM Unit :=
+def storeSyncPub (d : Dirs) (_held : RefreshLock d) (oid : String) (ownBytes : ByteArray) : TlM Unit :=
   writeLocalFile d d.relSyncPub s!"2 {oid} {ownBytes.size} {ByteArray.hash ownBytes}\n"
 
 /-- The last-sync marker `(ms, tip)` (see `relLastSync`): when this clone last
@@ -238,7 +247,7 @@ def isStealth (d : Dirs) : TlM Bool := do
 /-- Mark this state stealth (write the `.tl/local/stealth` marker, atomic-replace
     like the other `.tl/local` markers). Written only by `tl init --stealth` at
     creation; removing the marker (then `tl sync`) un-stealths. -/
-def markStealth (d : Dirs) : TlM Unit :=
+def markStealth (d : Dirs) (_held : MutationLock d) : TlM Unit :=
   writeLocalFile d d.relStealth "1\n"
 
 /-- The `corrupt-clock` saturation error (ADR-0007: removing the clock file

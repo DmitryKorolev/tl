@@ -68,6 +68,7 @@ import Tl.Store.Quarantine
 import Tl.Store.Segment
 import Tl.Store.Materialize
 import Tl.Store.Cache
+import Tl.Store.HeldLock
 import Tl.Store.Lock
 import Tl.Sync.Merge
 import Tl.Sync.Ref

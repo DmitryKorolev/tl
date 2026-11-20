@@ -69,7 +69,7 @@ def loadView (dirOverride : Option String) (skipBad : Bool := false) : TlM View 
   -- *this* state (`View.rollup_ofLoaded` and friends)
   return View.ofLoaded d loaded now replica
     (refresh.degraded.map (fun r =>
-      s!"served a moment-stale read: could not refresh from the shared ref ({r}) — fix git/filesystem access, then `tl sync` to catch up"))
+      s!"served a moment-stale read: could not fully materialize the shared ref ({r})"))
 
 /-- The disclosure for a skew-deferred op (ADR-0007), shared by the read and
     write paths so neither silently drops a future-dated op (ADR-0008
@@ -182,7 +182,7 @@ def performSync (d : Dirs) : TlM (Tl.Sync.LocalOutcome × Tl.Sync.RemoteOutcome 
   let (l, pnotes) ← if r.ran then
       (try
         let l2 ← Tl.Sync.syncLocal d ownId
-        pure ({ l with absorbed := (l.absorbed ++ l2.absorbed).eraseDups, tip := l2.tip }, ([] : List String))
+        pure ({ l with absorbed := (l.absorbed ++ l2.absorbed).eraseDups, tip := l2.tip, incomplete := l2.incomplete }, ([] : List String))
        catch e => pure (l, [s!"reconciled with the remote, but materializing the pulled changes locally failed ({e.message}) — the next read or `tl sync` will catch up"]))
     else pure (l, [])
   -- record last-sync only when the remote leg actually reconciled: lastSync means
@@ -191,7 +191,7 @@ def performSync (d : Dirs) : TlM (Tl.Sync.LocalOutcome × Tl.Sync.RemoteOutcome 
   if r.ran then
     let now ← liftSys (fun e => .mk' .internal s!"{e}") nowMs
     try storeLastSync d now r.tip catch _ => pure ()
-  return (l, r, pnotes)
+  return (l, r, if l.incomplete then Tl.Sync.incompleteRefreshMessage :: pnotes else pnotes)
 
 /-- The local-only sync posture (no remote contact): the resolved upstream name
     (git config), the last-sync time, and how many `refs/tl/log` commits the local
@@ -2848,7 +2848,12 @@ def cmdDoctor (dirOverride : Option String) (sync : Bool) : TlM CmdOut := do
   -- can stay absent until the next refresh. Extra local lines are valid and
   -- may be unpublished operations from a previous replica identity.
   let refMarkRow ← try
-      match ← loadRefMark d with
+      let mark ← loadRefMark d
+      -- An incomplete refresh may have left a marker for a previous tip.
+      let inspectTip ← if own.isNone && !(← isStealth d) && (← Tl.Sync.inGitRepo d) then
+          Tl.Sync.refTip d
+        else pure mark
+      match inspectTip with
       | none => pure (Json.mkObj [("name", Json.str "refMark"), ("status", Json.str "ok")], false)
       | some mark =>
         let refSegs ← Tl.Sync.readRefAt d mark
@@ -2864,8 +2869,9 @@ def cmdDoctor (dirOverride : Option String) (sync : Bool) : TlM CmdOut := do
           [("name", Json.str "refMark"),
            ("status", Json.str (if stale.isEmpty then "ok" else "warn")),
            ("staleSegments", jnum stale.length),
-           ("message", Json.str (if stale.isEmpty then "on-disk segments contain the marked ref lines"
-             else s!"{stale.length} on-disk segment(s) lack lines from the marked ref — run `tl sync` to re-materialize"))], false)
+           ("message", Json.str (if stale.isEmpty then "on-disk segments contain the inspected ref lines"
+             else if own.isNone then Tl.Sync.incompleteRefreshMessage
+             else s!"{stale.length} on-disk segment(s) lack lines from the inspected ref — run `tl sync` to re-materialize"))], false)
     catch e =>
       pure (Json.mkObj [("name", Json.str "refMark"), ("status", Json.str "warn"),
                         ("message", Json.str s!"could not check the refresh marker: {e.message}")], false)
@@ -3012,7 +3018,7 @@ def cmdSync (dirOverride : Option String) : TlM CmdOut := do
       "not a git repository — tl shares through refs/tl/log; run inside a git repo"
     else
       let localPart :=
-        (if l.published then "published your changes" else "already up to date")
+        (if l.incomplete then "local refresh incomplete" else if l.published then "published your changes" else "already up to date")
         ++ (if l.absorbed.isEmpty then "" else s!"; absorbed {l.absorbed.length} sibling(s)")
       let remotePart :=
         if !r.ran then "; no remote configured (no-upstream) — shared locally only"
@@ -3098,7 +3104,7 @@ def cmdInit (dirOverride : Option String) (stealth : Bool) : TlM CmdOut := do
   -- stealth (ADR-0001 §7): mark at *creation* so sharing stays disabled. The mode
   -- is fixed at creation — `--stealth` does not retroactively convert an existing
   -- repo, and a plain re-init never un-stealths. `stealthy` is the resulting state.
-  if stealth && created.isSome then markStealth dirs
+  if stealth && created.isSome then withStoreLock dirs .mutation (markStealth dirs)
   let stealthy ← isStealth dirs
   let stealthNote : List String :=
     if stealthy then
@@ -3111,7 +3117,7 @@ def cmdInit (dirOverride : Option String) (stealth : Bool) : TlM CmdOut := do
   let autosyncNote ← if stealthy then pure [] else Tl.Sync.autoSyncInitDefault dirs
   -- write/refresh the gitignored primer (ADR-0011 §3), through the no-follow
   -- shim like every other .tl write
-  writeLocalFile dirs (dirs.tlRel ++ "/README.md") readmePrimer
+  writePrimer dirs readmePrimer
   -- the committed discovery pointer: suggest adding it to a root agent file;
   -- never auto-edit the user's committed files (no-surprise ethos — ADR-0011
   -- §3, decision: print, do not write; create no file when none exists). Stealth
@@ -3203,8 +3209,10 @@ def logIsNonEmpty (d : Dirs) : TlM Bool := do
     other (ADR-0014 T6). Every clamp, skipped edge, and fallback time is disclosed. -/
 def cmdImport (dirOverride : Option String) (path : String) (sourceTagArg : Option String)
     (force allowLarge : Bool) (maxArg : Option Nat) : TlM CmdOut := do
+  let some tag := Tl.Import.SourceTag.parse? (sourceTagArg.getD "import")
+    | throw (.mk' .usage "choose a --source tag without a colon; source record IDs may contain colons")
   let opts : Tl.Import.ImportOptions :=
-    { sourceTag := sourceTagArg.getD "import", force, allowLarge, maxBytes := maxArg.getD 5000000 }
+    { sourceTag := tag, force, allowLarge, maxBytes := maxArg.getD 5000000 }
   -- resource-bounds gate from file metadata, BEFORE reading any content into
   -- memory (so a huge/hostile input is refused without loading it; ADR-0005)
   let inputBytes ← importInputBytes path
@@ -3242,7 +3250,9 @@ def cmdImport (dirOverride : Option String) (path : String) (sourceTagArg : Opti
   if (← logIsNonEmpty d) && !force then
     throw (.mk' .forceRequired "this repo already holds task state (a local segment or refs/tl/log) — `import` refuses to double-seed; pass --force to append the import as a fresh seed")
   let bytes := String.join (result.lines.map (· ++ "\n"))
-  Tl.Sync.writeForeignSegment d result.segmentReplica bytes.toUTF8
+  withStoreLock d .refresh fun refresh =>
+    withStoreLock d .mutation fun mutation =>
+      Tl.Sync.installSeedSegment d refresh mutation result.segmentReplica bytes.toUTF8
   let notes := result.disclosures ++ initNotes
   let data := Json.mkObj
     [("issues", jnum result.issueCount), ("ops", jnum result.opCount),

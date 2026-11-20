@@ -105,7 +105,7 @@ def commandSpecs : List CommandSpec :=
       summary := "one-shot bulk import of tl's JSONL format into a deterministic seed log",
       flags :=
         [ { name := "source", value := true,
-            summary := "source tag for deterministic ids + provenance (default 'import'); distinct sources never collide" },
+            summary := "colon-free source tag for deterministic ids and provenance (default 'import')" },
           { name := "force", value := false,
             summary := "seed even though the repo already has task state (the clobber gate; distinct from --allow-large)" },
           { name := "allow-large", value := false,

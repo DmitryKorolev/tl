@@ -13,7 +13,7 @@ trim any uncommitted suffix on the open descriptor (ADR-0008 crash hygiene — a
 writer never appends onto a newline-less tail), then one `O_APPEND` write
 per record line, then fsync. All opens ride the no-follow walk (§6).
 -/
-import Tl.Store.Paths
+import Tl.Store.HeldLock
 import Tl.Store.Lines
 import Tl.Clock.Replica
 
@@ -77,7 +77,7 @@ def tornTail (bytes : ByteArray) : Bool :=
 /-- Append complete lines for the owner or a shared quarantine decision under the
     mutation lock (the caller holds it): trim a crash fragment if needed,
     one `O_APPEND` write per record (§2), fsync (§2; F_FULLFSYNC on Darwin). -/
-def appendSegmentRawLocked (d : Dirs) (replicaId : String) (lines : List ByteArray)
+def appendSegmentRawLocked (d : Dirs) (_held : MutationLock d) (replicaId : String) (lines : List ByteArray)
     (previous : ByteArray) (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit := do
   -- create .tl/log through the no-follow shim mkdir (a planted
   -- `.tl/log -> /elsewhere` symlink is refused, never followed and created
@@ -99,8 +99,8 @@ def appendSegmentRawLocked (d : Dirs) (replicaId : String) (lines : List ByteArr
 
 /-- Rendered local operations use the same raw append path as recovered
     complete lines. Recovery must preserve even unknown/non-UTF-8 bytes. -/
-def appendOwn (d : Dirs) (replicaId : String) (lines : List String)
+def appendOwn (d : Dirs) (held : MutationLock d) (replicaId : String) (lines : List String)
     (previous : ByteArray) (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit :=
-  appendSegmentRawLocked d replicaId (lines.map String.toUTF8) previous syncMechanism
+  appendSegmentRawLocked d held replicaId (lines.map String.toUTF8) previous syncMechanism
 
 end Tl.Store

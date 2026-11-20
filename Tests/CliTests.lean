@@ -4097,6 +4097,31 @@ def cliSyncTwoCloneTests : IO (List Outcome) := do
     | .ok out => o := o ++ [check "doctor confirms the prescribed sync repaired the segment"
         ((refMarkRow out).bind (jStr · "status") == some "ok") out.data.compress]
     | .error e => o := o ++ [{ name := "doctor after repair", passed := false, msg := e.message }]
+    let restorePath := System.FilePath.mk tlB / "log" / (absorbedRep ++ ".jsonl")
+    let markerPath := System.FilePath.mk tlB / "local" / "ref-mark"
+    IO.FS.writeBinFile restorePath bytes
+    IO.FS.removeFile (System.FilePath.mk tlB / "local" / "replica")
+    IO.FS.removeFile markerPath
+    match ← run' ["list", "--dir", tlB] with
+    | .ok out => o := o ++ [check "an incomplete restore discloses the missing identity and withholds the marker"
+        (out.notes.any (·.contains "tl init") && jNat out.data "count" == some 1 &&
+          !(← markerPath.pathExists) && (← IO.FS.readBinFile restorePath) == bytes) out.data.compress]
+    | .error e => o := o ++ [check "read after partial restore" false e.message]
+    match ← run' ["sync", "--dir", tlB] with
+    | .ok out => o := o ++ [check "explicit sync also discloses an incomplete restore"
+        (out.notes.any (·.contains "tl init") && !(← markerPath.pathExists)) out.human]
+    | .error e => o := o ++ [check "sync after partial restore" false e.message]
+    match ← run' ["doctor", "--dir", tlB] with
+    | .ok out => o := o ++ [check "doctor prescribes identity recovery before sync"
+        ((refMarkRow out >>= (jStr · "message")).any (·.contains "tl init")) out.human]
+    | .error e => o := o ++ [check "doctor after partial restore" false e.message]
+    let _ ← run' ["init", "--dir", tlB]
+    let _ ← run' ["sync", "--dir", tlB]
+    o := o ++ [← expectData "repair restores all three shared tasks"
+      ["list", "--dir", tlB] (fun j => jNat j "count" == some 3),
+      ← expectData "doctor accepts repaired replica and marker"
+      ["doctor", "--dir", tlB] (fun j => jBool j "healthy" == some true &&
+        (jArr j "checks").any (fun row => jStr row "name" == some "refMark" && jStr row "status" == some "ok"))]
     let raw : ByteArray := ⟨#[255, 13]⟩
     IO.FS.writeBinFile segment.path ((← IO.FS.readBinFile segment.path) ++ joinLines [raw])
     let foreignPath := System.FilePath.mk tlB / "log" / (absorbedRep ++ ".jsonl")
@@ -5836,7 +5861,21 @@ def cliImportTests : IO (List Outcome) := do
   let fpath := (root / "in.jsonl").toString
   IO.FS.writeFile (root / "in.jsonl") fixture
   let dir := (root / ".tl").toString
-  let idOf (src : String) : String := "tl-" ++ Tl.Import.importIssueId "import" src
+  let idOf (src : String) : String := "tl-" ++ Tl.Import.importIssueId Tl.Import.SourceTag.defaultTag src
+  let pinned := [("PROJ-1", "cz6w4b4kghxawqz7"),
+    ("PROJ-7", "trmyjm09qsd4m1bx"),
+    ("PROJ-42", "sc3a5yye6s1pa8cr"),
+    ("PROJ-9", "bqg8j89sw0g79n1d"),
+    ("PROJ-3", "5yfcsgxhf4sbx42r")]
+  o := o ++ [check "import fixture keeps its published issue IDs"
+    (pinned.all fun (src, expected) => idOf src == "tl-" ++ expected) "fixture ID changed",
+    ← expectErr "a colon in a source tag gives a usage refusal before reading input"
+      ["import", fpath ++ ".absent", "--source", "team:a", "--dir", dir] .usage]
+  let colonFile := root / "colon.jsonl"
+  IO.FS.writeFile colonFile "{\"id\":\"a:7\",\"title\":\"sample\"}\n"
+  o := o ++ [← expectData "a source record ID may contain colons"
+    ["import", colonFile.toString, "--source", "team", "--dir", (root / "colon-state").toString]
+    (fun j => jNat j "issues" == some 1)]
   -- import: 5 issues, the priority clamp + the dangling edge both disclosed
   o := o ++ [← expectData "import seeds the issues and discloses the clamp + the dangling edge"
     ["import", fpath, "--dir", dir]
@@ -6170,7 +6209,7 @@ def cliImportBoundsTests : IO (List Outcome) := do
     IO.FS.writeFile (root / "in.jsonl") (String.join (recs.map (fun r => r.compress ++ "\n")))
     return ((root / "in.jsonl").toString, (root / ".tl").toString)
   let rep (n : Nat) : String := String.ofList (List.replicate n 'x')
-  let idOf (src : String) : String := "tl-" ++ Tl.Import.importIssueId "import" src
+  let idOf (src : String) : String := "tl-" ++ Tl.Import.importIssueId Tl.Import.SourceTag.defaultTag src
   let ctxNat (e : Tl.Error) (k : String) : Option Nat :=
     (e.context.lookup k).bind (fun v => v.getNat?.toOption)
   let ctxHas (e : Tl.Error) (k : String) : Bool := (e.context.lookup k).isSome
@@ -6748,8 +6787,8 @@ def cliCopiedReplicaTests : IO (List Outcome) := do
   let _ ← invoke a ["create", "only A"]
   let da := Dirs.ofStatePath (a / ".tl").toString
   let db := Dirs.ofStatePath (b / ".tl").toString
-  let seeded ← (do
-    persistClock db ⟨(← nowMs) + 3600000, 0⟩ : TlM Unit).run
+  let seeded ← (withStoreLock db .mutation fun held => do
+    persistClock db held ⟨(← nowMs) + 3600000, 0⟩ : TlM Unit).run
   if let .error e := seeded then throw (IO.userError e.message)
   let _ ← invoke b ["create", "only B"]
   for _ in [0:2] do
@@ -6764,8 +6803,8 @@ def cliCopiedReplicaTests : IO (List Outcome) := do
   -- Simulate pre-upgrade fast-path markers, with a valid tip but old semantics.
   let marked ← (do
     let tip ← Tl.Sync.refTip da
-    writeLocalFile da da.relRefMark (tip.getD "" ++ "\n")
-    writeLocalFile da da.relSyncPub s!"{tip.getD ""} 0 0\n" : TlM Unit).run
+    IO.FS.writeFile (da.absOf da.relRefMark) (tip.getD "" ++ "\n")
+    IO.FS.writeFile (da.absOf da.relSyncPub) s!"{tip.getD ""} 0 0\n" : TlM Unit).run
   if let .error e := marked then throw (IO.userError e.message)
   let upgrade ← invoke a ["list", "--limit", "0"]
   let bClock ← (loadClock db).run

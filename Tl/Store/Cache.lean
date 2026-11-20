@@ -526,7 +526,7 @@ def loadCache (d : Dirs) : TlM (Option FoldCache) := do
     a read-only filesystem or a lost write race never fails the command;
     staleness only costs the next invocation a rebuild. -/
 def saveCache (d : Dirs) (c : FoldCache) : TlM Unit := do
-  let _ ← liftM ((writeLocalFile d d.relCache (encodeCache c)).run.toBaseIO)
+  let _ ← liftM ((writeCacheContents d (encodeCache c)).run.toBaseIO)
   return ()
 
 /-- The cached read path — `readState` through the fold cache: enumerate →

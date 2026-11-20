@@ -93,8 +93,11 @@ no-auto-init rule (ADR-0012):
 - **Deterministic `tl` id from the source id.** The seed id is
   `tl-<crockford32(SHA-256("import:" ++ source-tag ++ ":" ++ source-id))[0..80 bits]>`
   — the `:`-delimited preimage and charset pinned in ADR-0007, the leftmost-bits
-  slice in ADR-0018. `source-tag` is the `--source <name>` (default `import`), so
-  distinct sources do not collide and a re-import is byte-stable. The original id
+  slice in ADR-0018. `source-tag` is the `--source <name>` (default `import`). Tags containing
+  a colon are refused before import. Source IDs may contain colons. The
+  namespace and source ID round-trip through the pre-hash encoding. Re-import
+  preserves existing IDs for accepted tags. Distinct inputs can still collide
+  in the truncated digest. The original id
   stays in the `ext:<source>` meta key, so existing references resolve (a shell
   lookup over `ext:*`, like slug resolution). This is the one documented
   exception to the random-triple id derivation.

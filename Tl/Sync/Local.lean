@@ -46,6 +46,7 @@ structure LocalOutcome where
   published : Bool
   /-- Replica ids whose bytes changed through foreign writeback or own recovery. -/
   absorbed : List String
+  incomplete : Bool := false
   /-- The resulting `refs/tl/log` tip. `none` when `ran` is false, or when
       the ref does not exist yet and this run published nothing into it —
       nothing new to publish, or no readable local replica to publish from
@@ -84,7 +85,7 @@ def segsEquiv (a b : List SegmentData) : Bool :=
     the log dir is created no-follow first, the temp open is no-follow, and the
     `rename` replaces the target name atomically (raw bytes, never a lossy
     String round-trip — a foreign segment may not be valid UTF-8). -/
-def writeForeignSegment (d : Dirs) (replicaId : String) (bytes : ByteArray)
+private def writeForeignSegment (d : Dirs) (_held : RefreshLock d) (replicaId : String) (bytes : ByteArray)
     (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit := do
   liftSys (mapSysError d.relLog) (Sys.mkdirNoFollow d.base d.relLog)
   let entropy ← liftSys (fun e => .mk' .internal s!"entropy unavailable: {e}") (Sys.entropy 8)
@@ -108,38 +109,118 @@ def writeForeignSegment (d : Dirs) (replicaId : String) (bytes : ByteArray)
     let _ ← (IO.FS.removeFile (d.absOf tmpRel)).toBaseIO
     throw (mapSysError rel e)
 
-/-- Materialize received segments: foreign files use atomic replace; an own
-    segment uses locked append recovery. Unknown identity still forbids replacing
-    existing files. Returns the ids whose local bytes changed. -/
-private def absorbForeign (d : Dirs) (ownReplica : Option String)
-    (localSegs final : List SegmentData) : TlM (List String) := do
-  let diskIndex := localSegs.foldl (fun index s => index.insert s.replicaId s.bytes)
+/-- Install a seed under both locks: refresh excludes a foreign rewrite and mutation
+    serializes the install with changes to the worktree's authoritative state. -/
+def installSeedSegment (d : Dirs) (refresh : RefreshLock d) (_mutation : MutationLock d)
+    (replicaId : String) (bytes : ByteArray)
+    (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit :=
+  writeForeignSegment d refresh replicaId bytes syncMechanism
+
+inductive SegmentAction where
+  | recover | replace | keep
+
+structure SegmentPlan where
+  replicaId : String
+  action : SegmentAction
+  previous : ByteArray
+  incoming : ByteArray
+
+def planSegment (own : Option String) (disk : Option ByteArray) (s : SegmentData) : SegmentPlan :=
+  let previous := disk.getD ByteArray.empty
+  let action := if own == some s.replicaId then .recover
+    else if previous == s.bytes || (own.isNone && disk.isSome) then .keep
+    else .replace
+  ⟨s.replicaId, action, previous, s.bytes⟩
+
+/-- The snapshot after successful I/O. Concurrent own appends can add more lines. -/
+def SegmentPlan.resultLines (p : SegmentPlan) : List ByteArray :=
+  match p.action with
+  | .replace => completeLines p.incoming
+  | .keep => completeLines p.previous
+  | .recover => completeLines p.previous ++
+      recoveryDelta (completeLines p.previous) (completeLines p.incoming)
+
+def SegmentPlan.complete (p : SegmentPlan) : Bool :=
+  match p.action with
+  | .replace | .recover => true
+  | .keep => p.previous == p.incoming ||
+      (recoveryDelta (completeLines p.previous) (completeLines p.incoming)).isEmpty
+
+def mayMarkRefresh (plans : List SegmentPlan) : Bool := plans.all SegmentPlan.complete
+
+theorem mayMarkRefresh_contains (plans : List SegmentPlan) (allowed : mayMarkRefresh plans)
+    (p : SegmentPlan) (member : p ∈ plans) (line : ByteArray) (received : line ∈ completeLines p.incoming) :
+    line ∈ p.resultLines := by
+  have ok := List.all_eq_true.mp allowed p member
+  cases action : p.action with
+  | replace => simpa only [SegmentPlan.resultLines, action] using received
+  | recover =>
+    simp only [SegmentPlan.resultLines, action]
+    exact (recoveryDelta_append_iff _ _ _).mpr (List.mem_append_right _ received)
+  | keep =>
+    simp only [SegmentPlan.complete, action, Bool.or_eq_true, List.isEmpty_iff] at ok
+    simp only [SegmentPlan.resultLines, action]
+    obtain same | covered := ok
+    · have eq : p.previous = p.incoming := ByteArray.ext (eq_of_beq
+        (show (p.previous.data == p.incoming.data) = true from same))
+      exact eq ▸ received
+    · apply Classical.byContradiction
+      intro absent
+      have h := (recoveryDelta_mem_iff _ _ line).mpr ⟨received, absent⟩
+      rw [covered] at h
+      exact List.not_mem_nil h
+
+def planSegments (own : Option String) (localSegs final : List SegmentData) :=
+  let disk := localSegs.foldl (fun index s => index.insert s.replicaId s.bytes)
     ({} : Std.HashMap String ByteArray)
-  let mut absorbed : List String := []
-  for s in final do
-    let onDisk := diskIndex[s.replicaId]?
-    -- write a foreign segment whose on-disk copy differs. When our own replica
-    -- id is unknown (the `.tl/local/replica` file was removed), we cannot prove
-    -- a given on-disk segment is not our own authoritative one, so we only
-    -- create absent segments — never clobber an existing file. That protects
-    -- unpublished own ops from being overwritten by the ref's older copy.
-    let mayWrite := match ownReplica with
-      | some own => s.replicaId != own
-      | none => onDisk.isNone
-    if ownReplica == some s.replicaId then
-      if ← recoverOwnSegment d s.replicaId s.bytes then
-        absorbed := s.replicaId :: absorbed
-    else if mayWrite && onDisk.getD ByteArray.empty != s.bytes then
-      writeForeignSegment d s.replicaId s.bytes
-      absorbed := s.replicaId :: absorbed
-  return absorbed.reverse
+  final.map fun s => planSegment own disk[s.replicaId]? s
+
+/-- Every received line has a place in the materialization for its own replica.
+    The union can carry additional unpublished lines. -/
+theorem markedRefresh_contains_ref (own : Option String) (disk ref : List SegmentData)
+    (allow : mayMarkRefresh (planSegments own disk (unionSegments ref disk)))
+    (rid : String) (line : ByteArray) (received : line ∈ completeLines (replicaBytes ref rid)) :
+    ∃ p ∈ planSegments own disk (unionSegments ref disk), p.replicaId = rid ∧ line ∈ p.resultLines := by
+  have merged := (unionSegments_mem_iff ref disk rid line).mpr (Or.inl received)
+  unfold replicaBytes at merged
+  cases found : (unionSegments ref disk).find? (fun s => s.replicaId == rid) with
+  | none =>
+    rw [found] at merged
+    exact False.elim (List.not_mem_nil (show line ∈ [] from merged))
+  | some s =>
+    rw [found] at merged
+    let index := disk.foldl (fun (m : Std.HashMap String ByteArray) seg => m.insert seg.replicaId seg.bytes) {}
+    let plan := planSegment own index[s.replicaId]? s
+    have member : plan ∈ planSegments own disk (unionSegments ref disk) :=
+      List.mem_map.mpr ⟨s, List.mem_of_find?_eq_some found, rfl⟩
+    have name : (s.replicaId == rid) = true := List.find?_some (p := fun seg : SegmentData => seg.replicaId == rid) found
+    exact ⟨plan, member, eq_of_beq name,
+      mayMarkRefresh_contains _ allow plan member line merged⟩
+
+def incompleteRefreshMessage : String :=
+  "the replica ID is missing and existing segments still lack shared lines — run `tl init` to establish a replica, then `tl sync` to recover the shared lines"
+
+/-- Apply the per-replica plan while the refresh lock excludes foreign replacements. -/
+private def absorbForeign (d : Dirs) (held : RefreshLock d) (ownReplica : Option String)
+    (localSegs final : List SegmentData) : TlM (List String × Bool) := do
+  let plans := planSegments ownReplica localSegs final
+  let mut absorbed := []
+  for p in plans do
+    match p.action with
+    | .recover =>
+      if ← recoverOwnSegment d p.replicaId p.incoming then absorbed := p.replicaId :: absorbed
+    | .replace =>
+      writeForeignSegment d held p.replicaId p.incoming
+      absorbed := p.replicaId :: absorbed
+    | .keep => pure ()
+  return (absorbed.reverse, mayMarkRefresh plans)
 
 /-- Record the reconciled tip in the read-time refresh marker, best-effort: a
     marker-write failure must never fail an otherwise-successful sync (the next
     read just re-materializes). Keeps a read right after `tl sync` on the fast
     path instead of re-reading the ref it already reconciled. -/
-private def markTip (d : Dirs) : Option String → TlM Unit
-  | some t => try storeRefMark d t catch _ => pure ()
+private def markTip (d : Dirs) (held : RefreshLock d) : Option String → TlM Unit
+  | some t => try storeRefMark d held t catch _ => pure ()
   | none => pure ()
 
 /-- The own segment's bytes within `localSegs` (empty if this replica has not
@@ -152,11 +233,11 @@ private def ownBytesOf (ownReplica : Option String) (localSegs : List SegmentDat
 /-- Record the publish marker after a reconcile that left our own segment in
     `tip` (best-effort, and only with a known own replica + an existing ref — a
     marker against `none` would never match a future `refTip`). -/
-private def markPub (d : Dirs) (ownReplica : Option String) (localSegs : List SegmentData) :
+private def markPub (d : Dirs) (held : RefreshLock d) (ownReplica : Option String) (localSegs : List SegmentData) :
     Option String → TlM Unit
   | some t =>
     match ownReplica with
-    | some _ => try storeSyncPub d t (ownBytesOf ownReplica localSegs) catch _ => pure ()
+    | some _ => try storeSyncPub d held t (ownBytesOf ownReplica localSegs) catch _ => pure ()
     | none => pure ()
   | none => pure ()
 
@@ -169,7 +250,7 @@ private def maxAttempts : Nat := 8
     a parameter only so a test can deterministically *lose* the CAS (moving
     the ref like a racing sibling between the read and the `update-ref`) and
     pin the retry's re-read. Production callers omit it. -/
-private def reconcile (d : Dirs) (ownReplica : Option String)
+private def reconcile (d : Dirs) (held : RefreshLock d) (ownReplica : Option String)
     (localSegs : List SegmentData) (beforeCas : TlM Unit) (usePublishMarker : Bool) : Nat → TlM LocalOutcome
   | 0 => throw (.mk' .internal
       "sync: refs/tl/log kept moving under concurrent writers — retry `tl sync`")
@@ -193,21 +274,21 @@ private def reconcile (d : Dirs) (ownReplica : Option String)
     if publish then
       beforeCas
       match ← writeRefCas d merged refForeign tip with
-      | none => reconcile d ownReplica localSegs beforeCas usePublishMarker fuel  -- lost the CAS race: retry
+      | none => reconcile d held ownReplica localSegs beforeCas usePublishMarker fuel  -- lost the CAS race: retry
       | some newTip =>
-        let absorbed ← absorbForeign d ownReplica localSegs merged
-        markTip d (some newTip)
-        markPub d ownReplica localSegs (some newTip)
-        return { ran := true, published := true, absorbed, tip := some newTip }
+        let (absorbed, complete) ← absorbForeign d held ownReplica localSegs merged
+        if complete then markTip d held (some newTip)
+        markPub d held ownReplica localSegs (some newTip)
+        return { ran := true, published := true, absorbed, incomplete := !complete, tip := some newTip }
     else
       -- `merged`'s foreign content equals the ref's (the local cache is a
       -- subset of the canonicalized ref), so we can absorb without writing it
-      let absorbed ← absorbForeign d ownReplica localSegs merged
-      markTip d tip
+      let (absorbed, complete) ← absorbForeign d held ownReplica localSegs merged
+      if complete then markTip d held tip
       -- own's content is in `tip` (no divergence ⇒ no publish), so record the
       -- marker for the next fast-out (no-op when `tip` is none — no ref yet)
-      markPub d ownReplica localSegs tip
-      return { ran := true, published := false, absorbed, tip }
+      markPub d held ownReplica localSegs tip
+      return { ran := true, published := false, absorbed, incomplete := !complete, tip }
 
 /-- The local leg: reconcile against `refs/tl/log` (publish own, absorb
     siblings). A no-op `ran := false` outside a git repo — there is no shared
@@ -219,11 +300,10 @@ def syncLocal (d : Dirs) (ownReplica : Option String)
   if !(← inGitRepo d) then
     return { ran := false, published := false, absorbed := [], tip := none }
   liftSys (mapSysError d.relLocal) (Sys.mkdirNoFollow d.base d.relLocal)
-  let lock ← acquireLock d (materialization := true)
-  try
+  withStoreLock d .refresh fun held => do
     let (localSegs, _) ← readSegments d
-    reconcile d ownReplica localSegs beforeCas usePublishMarker maxAttempts
-  finally releaseLock lock
+    reconcile d held ownReplica localSegs beforeCas usePublishMarker maxAttempts
+
 
 /-! ## Read-time refresh (ADR-0016 §3) -/
 
@@ -241,7 +321,7 @@ structure RefreshOutcome where
   degraded : Option String
 deriving Repr, Inhabited
 
-private def refreshLocked (d : Dirs) (ownReplica : Option String) (beforeMark : TlM Unit) :
+private def refreshLocked (d : Dirs) (held : RefreshLock d) (ownReplica : Option String) (beforeMark : TlM Unit) :
     TlM RefreshOutcome := do
   match ← pinLogRef d with
   | none => return { refreshed := false, absorbed := [], tip := none, degraded := none }
@@ -253,9 +333,11 @@ private def refreshLocked (d : Dirs) (ownReplica : Option String) (beforeMark : 
     -- Materialize the union so its unpublished complete lines survive.
     let (refSegs, _) ← readPinnedEntries d pinned
     let (localSegs, _) ← readSegments d
-    let absorbed ← absorbForeign d ownReplica localSegs (unionSegments refSegs localSegs)
+    let (absorbed, complete) ← absorbForeign d held ownReplica localSegs (unionSegments refSegs localSegs)
+    unless complete do
+      return { refreshed := false, absorbed, tip := some tip, degraded := some incompleteRefreshMessage }
     beforeMark
-    storeRefMark d tip
+    storeRefMark d held tip
     return { refreshed := true, absorbed, tip := some tip, degraded := none }
 
 private def refreshBody (d : Dirs) (ownReplica : Option String) (beforeMark : TlM Unit) :
@@ -267,9 +349,8 @@ private def refreshBody (d : Dirs) (ownReplica : Option String) (beforeMark : Tl
     return { refreshed := false, absorbed := [], tip, degraded := none }
   -- A busy reader can fall back to its current disk view. The winner owns
   -- materialization through marker publication. Re-pin after taking the lock.
-  let lock ← acquireLock d 0 (materialization := true)
-  try refreshLocked d ownReplica beforeMark
-  finally releaseLock lock
+  withStoreLock d .refresh (timeoutMs := 0) fun held => refreshLocked d held ownReplica beforeMark
+
 
 /-- Read-time refresh: before a read folds `.tl/log/`, cheaply detect whether a
     sibling published to the shared `refs/tl/log` (an O(1) OID compare against
