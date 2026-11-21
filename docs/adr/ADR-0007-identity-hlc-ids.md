@@ -96,6 +96,8 @@ separates slugs from ids, so forbidding digits would protect nothing while
 merging distinct terms (`sha256`/`sha3` → `sha`). Crockford symbol-aliasing is
 **not** applied to slugs — they are author intent, not transcribed entropy, so
 `s0` ≠ `so`. A slug may not begin with `tl-` (the reserved id prefix).
+Create, update, and import validate this grammar and refuse an empty slug.
+Readers still accept log records written by earlier versions and peers.
 
 ### The nonce
 

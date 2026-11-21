@@ -32,6 +32,7 @@ outgoing edges by source id:
 ```json
 { "id": "PROJ-42",
   "title": "Write the parser",
+  "slug": "parser",
   "status": "open",                      // open | in_progress | done | cancelled (default open)
   "priority": 2,                         // 0–4, 0 = highest (default 2; clamped + disclosed)
   "assignee": "alice",                   // optional
@@ -47,10 +48,10 @@ outgoing edges by source id:
   "createdAt": "…", "closedAt": "…", "claimedAt": "…" } // optional ISO-8601 provenance
 ```
 
-Only `id` and `title` are required; everything else takes the documented
-default. Edge endpoints reference other records' `id`s. Unknown keys are
-preserved into `meta` under `import:<key>` rather than dropped, so a richer
-source loses nothing.
+Only `id` and `title` are required. A title must contain a non-whitespace
+character. An optional `slug` uses the local write grammar from ADR-0007
+and becomes the issue's lookup handle. Edge endpoints reference other records'
+`id`s. The importer preserves unknown keys in `meta` under `import:<key>`.
 
 The format deliberately mirrors tl's own model, so the mapping is direct —
 there is no per-tracker translation table in the importer. Mapping a specific
@@ -179,8 +180,8 @@ Two separate explicit gates, never conflated — one flag must not bypass both:
     line cannot drive the JSON parser unbounded. Raising `--max` lifts these
     together.
   - **The granular per-field net**, sized by *fixed constants* independent of
-    `--max`: title / single-line 1 KiB, description / notes 64 KiB, per-label
-    1 KiB, per-meta-key 1 KiB (checked on the stored key — the derived
+    `--max`: title / slug / other single-line fields 1 KiB, description / notes
+    64 KiB, per-label 1 KiB, per-meta-key 1 KiB (checked on the stored key — the derived
     `import:<k>` and `ext:<source>` forms included, so an over-long `--source`
     tag is caught), per-meta-value 4 KiB, ≤ 64 labels, ≤ 64 meta entries
     (pre-dedup, counting the ≤ 3 derived keys), ≤ 128 raw (pre-skip) edges, and

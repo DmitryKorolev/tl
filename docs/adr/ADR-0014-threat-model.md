@@ -253,6 +253,11 @@ per-field byte size, label/meta key+value size, label/meta/edge counts,
 parent-chain depth, and the derived seed size — are enforced (fixed constants
 that `--max` does not scale; only `--allow-large` disarms them), collecting
 every violation in one fail-closed pass with a machine-readable `context` list.
+These input limits apply to bulk import, where one source can amplify into many
+records and operations. Ordinary CLI writes and ref sync preserve valid log
+records at their original size. This keeps a locally committed record readable
+after sync, including records created by earlier versions. The render limits
+in T1 still bound the displayed fields.
 One residual stays open: a single line under the per-line byte cap can nest JSON
 brackets deeply enough to stress the parser before any field bound is measured
 (a carried limitation, docs/overview.md). Injection content is handled by T1's

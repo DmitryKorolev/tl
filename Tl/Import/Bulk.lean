@@ -15,7 +15,7 @@ fold. Edge endpoints reference other records' source ids; a dangling endpoint
 is skipped and disclosed (no placeholder issue is fabricated, ADR-0005).
 -/
 import Tl.Format.Codec
-import Tl.Format.Ids
+import Tl.Format.Fields
 import Tl.Format.Time
 import Tl.Hash.Sha256
 
@@ -32,7 +32,8 @@ open Lean (Json)
     unknown keys (`import:<k>`) and the source ref (`ext:<tag>`). -/
 structure ImportRecord where
   sourceId : String
-  title : String
+  title : Title
+  slug : Option Slug := none
   status : Status := .Open
   priority : Fin 5 := ⟨2, by decide⟩
   assignee : Option String := none
@@ -172,7 +173,7 @@ private def packHlc (physMs logical : Nat) : Nat := physMs * 2 ^ 16 + logical
 private def malformed (msg : String) : Tl.Error := .mk' .malformedLine msg
 
 private def knownKeys : List String :=
-  ["id", "title", "status", "priority", "assignee", "description", "notes",
+  ["id", "title", "slug", "status", "priority", "assignee", "description", "notes",
    "labels", "deferUntil", "closeResolution", "duplicateOf", "blockedBy",
    "parent", "related", "meta", "createdAt", "closedAt", "claimedAt"]
 
@@ -236,6 +237,12 @@ def parseRecord (line : String) : Except Tl.Error (ImportRecord × List String) 
     | throw (malformed "import record needs a string \"id\" (the source id)")
   let some (Json.str title) := (j.getObjVal? "title").toOption
     | throw (malformed s!"import record {sid}: needs a string \"title\"")
+  let some title := Title.parse? title
+    | throw (malformed s!"import record {sid}: {Title.hint}")
+  let slug ← (← optStrField j sid "slug").mapM fun raw =>
+    match Slug.parse? raw with
+    | some slug => pure slug
+    | none => throw (malformed s!"import record {sid}: {Slug.hint}")
   let mut disc : List String := []
   -- status
   let status ← match (j.getObjVal? "status").toOption with
@@ -307,7 +314,7 @@ def parseRecord (line : String) : Except Tl.Error (ImportRecord × List String) 
         (fun (k, v) => (s!"import:{k}", jsonToMetaStr v))
     | none => []
   let rec0 : ImportRecord :=
-    { sourceId := sid, title, status, priority, assignee, description, notes,
+    { sourceId := sid, title, slug, status, priority, assignee, description, notes,
       labels, deferUntil, closeRes, duplicateOf, blockedBy, parent, related,
       metaKv := metaExplicit ++ unknownMeta, createdAt, closedAt, claimedAt, raw := line }
   return (rec0, disc)
@@ -416,7 +423,8 @@ def buildSeed (opts : ImportOptions) (records : List (String × ImportRecord))
       ⟨hlc, replicaNat, importNonce tag r.sourceId role id⟩
     -- create carries the scalars (status/assignee come from the lifecycle ops)
     let createWrites : ScalarWrites :=
-      { title := some r.title, priority := some r.priority,
+      { title := some r.title.value, priority := some r.priority,
+        slug := r.slug.map (some ∘ Slug.value),
         description := r.description.map some,
         deferUntil := r.deferUntil.map some }
     let createOp := parsedLine (.create id createWrites) (stamp "create" (packHlc createMs 0)) actor
@@ -629,7 +637,8 @@ private def recordViolations (r : ImportRecord) : List BoundViolation :=
   let metaTotal := r.metaKv.length + 2 + (if r.duplicateOf.isSome then 1 else 0)
   let edgesTotal := r.blockedBy.length + r.related.length + (if r.parent.isSome then 1 else 0)
   let scalars : List (Option BoundViolation) :=
-    [ bytesV "title" "title" Bounds.singleLineBytes r.title,
+    [ bytesV "title" "title" Bounds.singleLineBytes r.title.value,
+      r.slug.bind (fun slug => bytesV "slug" "slug" Bounds.singleLineBytes slug.value),
       r.assignee.bind (bytesV "assignee" "assignee" Bounds.singleLineBytes),
       bytesV "sourceId" "source id" Bounds.singleLineBytes sid,
       r.description.bind (bytesV "description" "description" Bounds.multiLineBytes),

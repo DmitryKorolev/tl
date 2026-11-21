@@ -1627,8 +1627,8 @@ def cmdLog (dirOverride : Option String) (idTok : Option String) (limit : Nat)
 private def writeNow (v : TxContext) (parsed : List ParsedOp) : View :=
   postView v parsed v.now
 
-def cmdCreate (dirOverride : Option String) (title : String) (priority : Option Nat)
-    (description slug : Option String) (actor : String)
+def cmdCreate (dirOverride : Option String) (title : Title) (priority : Option Nat)
+    (description : Option String) (slug : Option Slug) (actor : String)
     (blockedBy blocks parents related : List String) : TlM CmdOut := do
   let edgeCount := blockedBy.length + blocks.length + parents.length + related.length
   let prio : Option (Fin 5) := priority.map (fun p => ⟨min p 4, Nat.lt_succ_of_le (Nat.min_le_right p 4)⟩)
@@ -1651,14 +1651,15 @@ def cmdCreate (dirOverride : Option String) (title : String) (priority : Option 
             .relate (if decide (id ≤ r) then (id, r, EdgeKind.Related)
                      else (r, id, EdgeKind.Related)))
       .ok (WireOp.create id
-        { title := some title, priority := prio, description := description.map some, slug := slug.map some }
+        { title := some title.value, priority := prio, description := description.map some,
+          slug := slug.map (some ∘ Slug.value) }
         :: edgeOps))
   let v := writeNow ctx parsed
   let some newId := parsed.head?.bind (fun p =>
       match p.op with | .create i _ => some i | _ => none)
     | throw (.mk' .internal "create wrote no create record")
   return { data := issueObj v newId
-           human := s!"Created {displayId newId}  {sanitizeSingle title}"
+           human := s!"Created {displayId newId}  {sanitizeSingle title.value}"
            notes := freshNotes ++ writeNotes ctx ++ (← Tl.Sync.autoSyncLocal d ctx.replica) }
 
 /-- After a durable claim, re-derive the echo from the freshly-synced state via
@@ -1965,7 +1966,7 @@ def validateUpdateNotes (notes appendNotes : Option String) : Except Tl.Error Un
     that dropped a racing writer's line wholesale) are gone — each fails with a
     usage error that teaches the replacement, `tl note add`. -/
 def cmdUpdate (dirOverride : Option String) (tok : String)
-    (title description notes appendNotes slug : Option String)
+    (title : Option Title) (description notes appendNotes : Option String) (slug : Option Slug)
     (priority : Option Nat) (actor : String) : TlM CmdOut := do
   MonadExcept.ofExcept (validateUpdateNotes notes appendNotes)
   if title.isNone && description.isNone && slug.isNone && priority.isNone then
@@ -1975,8 +1976,8 @@ def cmdUpdate (dirOverride : Option String) (tok : String)
   let (d, _, freshNotes) ← Tl.Sync.preWriteRefresh dirOverride
   let (ctx, parsed) ← transact d (some actor) 1 (fun ctx _ => do
     let i ← resolveToken ctx.loaded.state tok
-    .ok [.update i { title, priority := prio,
-                     description := description.map some, slug := slug.map some }])
+    .ok [.update i { title := title.map Title.value, priority := prio,
+                     description := description.map some, slug := slug.map (some ∘ Slug.value) }])
   let v := writeNow ctx parsed
   let some i := parsed.head?.bind (fun p =>
       match p.op with | .update ui _ => some ui | _ => none)

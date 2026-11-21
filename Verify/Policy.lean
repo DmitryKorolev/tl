@@ -47,6 +47,8 @@ def importViolations (policy : ImportPolicy) (scope : String)
   return errors
 
 def landmarkTheorems : Array Name := #[
+  `Tl.Format.Slug.ne_displayId,
+  `Tl.Cli.resolveToken_uniqueSlug,
   `Tl.Kernel.State.merge_comm,
   `Tl.Kernel.State.merge_assoc,
   `Tl.Kernel.State.merge_idem,

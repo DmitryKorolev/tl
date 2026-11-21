@@ -5975,6 +5975,251 @@ def cliReadyFacetTests : IO (List Outcome) := do
     (fun j => jNat j "count" == some 2)]
   return o
 
+/-- Distinguish a positional token from a flag value and check the durable
+    record through a fresh read. The existing option grammar reserves a
+    leading double dash in positionals. A named value can use `--flag=value`. -/
+private def cliTextBoundaryTests : IO (List Outcome) := do
+  let mut outcomes := []
+  let dir ← freshDir
+  let cases :=
+    [("empty", ""), ("whitespace", " \t"), ("dash", "-word"), ("double dash", "--word"),
+     ("id affix", "tl-look"), ("uppercase", "MiXeD"), ("space", "two words"), ("newline", "a\nb"),
+     ("control", "a\x1b[31mb"), ("large", String.ofList (List.replicate 65537 'x'))]
+  let args := ["--dir", dir, "--actor", "writer"]
+  let readArgs := ["--dir", dir]
+  let isUsage (result : Except Tl.Error CmdOut) :=
+    match result with | .error e => e.code == .usage | .ok _ => false
+  for ((name, raw), index) in cases.zipIdx do
+    let slug := s!"boundary-{index}"
+    let blank := raw.trimAscii.isEmpty
+    let positional := !raw.startsWith "--"
+    let create ← run' (["create", raw, "--slug", slug] ++ args)
+    let (id, createOK) ← match create with
+      | .ok out => pure ((jStr out.data "id").getD "",
+          !blank && positional && jStr out.data "title" == some (sanitizeSingle raw))
+      | .error e =>
+        let bare ← mkIssue dir "fallback title" ["--slug", slug]
+        pure ("tl-" ++ bare, (blank || !positional) && e.code == .usage)
+    let update ← run' (["update", id, "--title=" ++ raw, "--description=" ++ raw] ++ args)
+    let _ ← run' (["update", id, "--description=" ++ raw] ++ args)
+    let title := if blank then "fallback title" else sanitizeSingle raw
+    let label ← run' (["label", "add", id, raw] ++ args)
+    let note ← run' (["note", "add", id, raw] ++ args)
+    let key ← run' (["meta", "set", id, raw, "key-value"] ++ args)
+    let value ← run' (["meta", "set", id, "data-value", raw] ++ args)
+    let claim ← run' (["claim", id, "--actor=" ++ raw] ++ readArgs)
+    let shown ← run' (["show", slug] ++ readArgs)
+    let listed ← run' (["list", "--assignee=" ++ raw, "--limit", "0"] ++ readArgs)
+    let notes ← run' (["note", "list", id] ++ readArgs)
+    let requirePositional (result : Except Tl.Error CmdOut) :=
+      if positional && !blank then result.isOk else isUsage result
+    let writes := createOK && (if blank then isUsage update else update.isOk) &&
+      [label, note, key].all requirePositional &&
+      (if positional then value.isOk else isUsage value) && claim.isOk
+    let readOK := match shown, listed, notes with
+      | .ok issue, .ok rows, .ok journal =>
+        let expectedPositional := positional && !blank
+        let single := sanitizeSingle raw
+        let metadata := jGet issue.data "meta"
+        let labels := (jArr issue.data "labels").filterMap (·.getStr?.toOption)
+        let entries := jArr journal.data "notes"
+        jStr issue.data "id" == some id && jStr issue.data "title" == some title &&
+          jStr issue.data "description" == some (sanitizeMulti raw) &&
+          jStr issue.data "assignee" == some single &&
+          labels == (if expectedPositional then [single] else []) &&
+          (metadata.bind (jStr · raw)) == (if expectedPositional then some "key-value" else none) &&
+          (metadata.bind (jStr · "data-value")) == (if positional then some single else none) &&
+          (if expectedPositional then (entries.map (jStr · "text")) == [some (sanitizeMulti raw)]
+            else entries.isEmpty) &&
+          (jArr rows.data "items").any (fun row => jStr row "id" == some id)
+      | _, _, _ => false
+    outcomes := outcomes ++ [
+      check s!"free-text {name}: writes follow field and option grammar" writes,
+      check s!"free-text {name}: show, slug, note list and assignee list round-trip" readOK]
+  return outcomes ++ [← expectErr "a bare double dash is an unknown option under the current grammar"
+    (["create", "--", "-word"] ++ args) .usage
+    (fun e => e.message.contains "unknown flag")]
+
+private def cliInvalidArgvTests : IO (List Outcome) := do
+  let mut outcomes := []
+  let dir ← freshDir
+  let bare ← mkIssue dir "base" ["--slug", "argv-test"]
+  let id := "tl-" ++ bare
+  let exe := (← IO.currentDir) / ".lake" / "build" / "bin" / "tl"
+  -- The shell supplies a byte that Lean cannot construct in a String. Only
+  -- the marker is substituted. Every argument is forwarded as one token.
+  let argv := String.intercalate "\n" [
+    "exe=$1",
+    "shift",
+    "marker=$(printf 'bad\\377end')",
+    "n=$#",
+    "while [ \"$n\" -gt 0 ]; do",
+    "  a=$1; shift",
+    "  case $a in @raw@) a=$marker;; esac",
+    "  set -- \"$@\" \"$a\"",
+    "  n=$((n - 1))",
+    "done",
+    "exec \"$exe\" \"$@\"" ]
+  let run (args : List String) := IO.Process.output {
+    cmd := "/bin/sh"
+    args := #["-c", argv, "fixture", exe.toString] ++ (args ++ ["--dir", dir, "--json"]).toArray }
+  let replacement := "bad�end"
+  let cases : List (String × List String × (Json → Bool)) :=
+    [("title", ["update", id, "--title", "@raw@"], fun j => jStr j "title" == some replacement),
+     ("description", ["update", id, "--description", "@raw@"], fun j =>
+       jStr j "description" == some replacement),
+     ("label", ["label", "add", id, "@raw@"], fun j => jStr j "label" == some replacement),
+     ("meta key", ["meta", "set", id, "@raw@", "value"], fun j => jStr j "key" == some replacement),
+     ("meta value", ["meta", "set", id, "key", "@raw@"], fun j => jStr j "value" == some replacement),
+     ("note", ["note", "add", id, "@raw@"], fun j => jSub j "note" "text" == some replacement),
+     ("actor", ["claim", id, "--actor", "@raw@"], fun j => jStr j "assignee" == some replacement),
+     ("assignee facet", ["list", "--assignee", "@raw@"], fun j =>
+       (jArr j "items").any (fun item => jStr item "id" == some id))]
+  for (field, args, accepts) in cases do
+    let out ← run args
+    let result := (Json.parse out.stdout).toOption.bind (jGet · "data")
+    outcomes := outcomes ++ [check s!"invalid UTF-8 argv is repaired before {field} processing"
+      (out.exitCode == 0 && result.any accepts) (out.stdout ++ out.stderr)]
+  let slug ← run ["update", id, "--slug", "@raw@"]
+  return outcomes ++ [check "invalid UTF-8 argv cannot become an accepted slug"
+    (slug.exitCode == 2 &&
+      ((Json.parse slug.stdout).toOption.bind (fun j => jSub j "error" "code")) == some "usage")
+    (slug.stdout ++ slug.stderr)]
+
+private def cliIssueListParityTests : IO (List Outcome) := do
+  let dir ← freshDir
+  let a ← mkIssue dir "prerequisite"
+  let b ← mkIssue dir "dependent" ["--blocked-by", "tl-" ++ a]
+  let c ← mkIssue dir "cycle member"
+  let _ ← run' ["dep", "add", "tl-" ++ c, "tl-" ++ c, "--dir", dir]
+  let _ ← run' ["note", "add", "tl-" ++ a, "journal entry", "--dir", dir]
+  let ids := [a, b, c].map ("tl-" ++ ·)
+  let showsId (human id : String) : Bool :=
+    if id.startsWith "tl-" then
+      (human.splitOn " ").any fun word =>
+        word.startsWith "tl-" && word.length >= 3 + shortIdFloor && id.startsWith word &&
+        (ids.filter (·.startsWith word)) == [id]
+    else human.contains s!"[{id}]"
+  let fieldIds (field : String) (j : Json) := (jArr j field).filterMap (jStr · "id")
+  let stringIds (field : String) (j : Json) := (jArr j field).filterMap (·.getStr?.toOption)
+  let rows : List (List String × (Json → List String)) :=
+    [(["ready"], fieldIds "items"), (["list"], fieldIds "items"),
+     (["list", "--flat"], fieldIds "items"),
+     (["dep", "critical"], fieldIds "items"),
+     (["dep", "cycles"], fun j => (jArr j "cycles").flatMap (stringIds "issues")),
+     (["dep", "path", "tl-" ++ a, "tl-" ++ b], stringIds "path"),
+     (["unblocks", "tl-" ++ a], fieldIds "freed"),
+     (["why", "tl-" ++ b], fun j => (jGet j "explanation").toList.flatMap (fieldIds "nodes")),
+     (["note", "list", "tl-" ++ a], fieldIds "notes"),
+     (["log", "--since", "all"], fun j => (jArr j "entries").flatMap (stringIds "targets"))]
+  rows.mapM fun (argv, members) => do
+    let name := s!"{String.intercalate " " (argv.take 2)}: human output includes each JSON issue"
+    match ← run' (argv ++ ["--dir", dir]) with
+    | .error e => return check name false e.message
+    | .ok out =>
+      let shown := members out.data
+      -- Normalize line separators only. Keep complete tokens to ensure one id
+      -- cannot satisfy two witnesses that happen to share a prefix.
+      let human := out.human.replace "\n" " "
+      return check name (!shown.isEmpty && shown.all (showsId human)) out.human
+
+private def cliTitleSlugTests : IO (List Outcome) := do
+  let mut outcomes := []
+  let dir ← freshDir
+  let bare ← mkIssue dir "original title" ["--slug", "original-2"]
+  let id := "tl-" ++ bare
+  let command (args : List String) := args ++ ["--dir", dir]
+  let root ← IO.FS.createTempDir
+  try
+    let imported := (root / ".tl").toString
+    let input := root / "records.jsonl"
+    let write (title : String) (slug : Option Json) :=
+      IO.FS.writeFile input ((Json.mkObj ([("id", Json.str "source"), ("title", Json.str title)] ++
+        (slug.toList.map ("slug", ·)))).compress ++ "\n")
+    let importArgs := ["import", input.toString, "--dir", imported]
+    for (name, title) in [("empty", ""), ("ASCII whitespace", " \t\r\n"),
+        ("Unicode whitespace", String.singleton (Char.ofNat 0x3000))] do
+      let explains (e : Tl.Error) := e.message.contains "give a title"
+      write title none
+      outcomes := outcomes ++ [
+        ← expectErr s!"create refuses {name} title" (command ["create", title]) .usage explains,
+        ← expectErr s!"update refuses {name} title" (command ["update", id, "--title", title])
+          .usage explains,
+        ← expectErr s!"import refuses {name} title" importArgs .malformedLine explains]
+    for (name, slug) in [("empty", ""), ("uppercase", "Camel"), ("reserved prefix", "tl-hidden"),
+        ("whitespace", " "), ("leading hyphen", "-slug"), ("trailing hyphen", "slug-"),
+        ("double hyphen", "a--b"), ("punctuation", "a:b"), ("non-ASCII", "café"),
+        ("embedded space", "two words"), ("newline", "break\nline")] do
+      let explains (e : Tl.Error) := e.message.contains "give a slug matching"
+      write "valid title" (some (Json.str slug))
+      outcomes := outcomes ++ [
+        ← expectErr s!"create refuses {name} slug" (command ["create", "title", "--slug", slug])
+          .usage explains,
+        ← expectErr s!"update refuses {name} slug" (command ["update", id, "--slug", slug])
+          .usage explains,
+        ← expectErr s!"import refuses {name} slug" importArgs .malformedLine explains]
+    write "valid title" (some (Json.num 1))
+    outcomes := outcomes ++ [
+      ← expectErr "import requires an optional slug to be a string" importArgs .malformedLine
+        (fun e => e.message.contains "\"slug\" must be a string"),
+      check "import field refusals leave no state directory"
+        (!(← (System.FilePath.mk imported).pathExists)) imported,
+      ← expectData "refused title and slug writes leave the existing issue intact"
+        (command ["show", "original-2"])
+        (fun j => jStr j "id" == some id && jStr j "title" == some "original title"),
+      ← expectData "refused creates leave no extra row" (command ["list", "--all"])
+        (fun j => jNat j "count" == some 1),
+      ← expectData "update accepts a valid mixed letter and digit slug"
+        (command ["update", id, "--slug", "n0-73", "--title", "  retained text  "])
+        (fun j => jStr j "slug" == some "n0-73"),
+      ← expectData "updated slug resolves without changing the issue id" (command ["show", "N0-73"])
+        (fun j => jStr j "id" == some id && jStr j "title" == some "  retained text  ")]
+    let longSlug := String.ofList (List.replicate 2048 'x')
+    outcomes := outcomes ++ [
+      ← expectData "ordinary updates accept a slug beyond the bulk-import size limit"
+        (command ["update", id, "--slug", longSlug])
+        (fun j => jStr j "slug" == some (sanitizeSingle longSlug)),
+      ← expectData "an ordinary over-bound slug remains resolvable with its original bytes"
+        (command ["show", longSlug]) (fun j => jStr j "id" == some id)]
+    write "imported title" (some (Json.str "imported-7"))
+    outcomes := outcomes ++ [
+      ← expectData "import writes valid optional slug" importArgs (fun j => jNat j "issues" == some 1),
+      ← expectData "imported slug resolves to the seeded issue" ["show", "imported-7", "--dir", imported]
+        (fun j => jStr j "title" == some "imported title" && jStr j "slug" == some "imported-7")]
+    write "second import" (some Json.null)
+    outcomes := outcomes ++ [← expectData "import accepts a null optional slug"
+      (importArgs ++ ["--force"]) (fun j => jNat j "issues" == some 1)]
+    let stem := "1zzzzzzzzzzzz"
+    let foreign := System.FilePath.mk dir / "log" / (stem ++ ".jsonl")
+    let stamp := ((← nowMs) + 10000) * 2 ^ 16
+    IO.FS.writeFile foreign
+      (foreignLine (.update bare { title := some "", slug := some (some "Legacy Slug") })
+        stamp stem "peer" ++ "\n")
+    outcomes := outcomes ++ [
+      ← expectData "read tolerates blank title and noncanonical slug from an older segment"
+        (command ["show", id])
+        (fun j => jStr j "title" == some "" && jStr j "slug" == some "Legacy Slug"),
+      ← expectData "list keeps the legacy issue findable by id" (command ["list", "--all"])
+        (fun j => (jArr j "items").any (fun item => jStr item "id" == some id))]
+    let exe := (← IO.currentDir) / ".lake" / "build" / "bin" / "tl"
+    for (args, hint) in [(["create", " "], "give a title"), (["update", id, "--title", ""], "give a title"),
+        (["create", "title", "--slug", "Bad"], "give a slug"),
+        (["update", id, "--slug", ""], "give a slug")] do
+      let run (flags : List String) := IO.Process.output {
+        cmd := exe.toString
+        args := (command args ++ flags).toArray }
+      let human ← run ["--plain"]
+      let json ← run ["--json"]
+      let envelope := (Json.parse json.stdout).toOption
+      outcomes := outcomes ++ [check s!"human and JSON both refuse {args.headD ""} with {hint}"
+        (human.exitCode == 2 && json.exitCode == 2 && human.stdout.isEmpty &&
+          human.stderr == json.stderr && human.stderr.contains hint &&
+          (envelope.bind (fun j => jSub j "error" "code")) == some "usage" &&
+          (envelope.bind (fun j => jSub j "error" "message")).any (·.contains hint)) json.stdout]
+    return outcomes
+  finally
+    IO.FS.removeDirAll root
+
 /-- `tl import` (ADR-0005) — the differential test: import the committed
     fixture `Tests/fixtures/import-sample.jsonl`, then assert the materialized
     state matches the records' fields, statuses, and edges, and `ready`
@@ -6370,6 +6615,22 @@ def cliImportBoundsTests : IO (List Outcome) := do
     ["import", fp2, "--dir", dir2] .forceRequired
     (fun e => (e.message.splitOn "title").length > 1 && (e.message.splitOn "record A").length > 1
       && ctxNat e "violationCount" == some 1 && ctxHas e "boundsViolations")]
+  let slugRecord (size : Nat) := Json.mkObj
+    [("id", Json.str "slug-source"), ("title", Json.str "t"), ("slug", Json.str (rep size))]
+  let (slugAt, slugAtDir) ← writeJsonl [slugRecord 1024]
+  let (slugOver, slugOverDir) ← writeJsonl [slugRecord 1025]
+  o := o ++ [
+    ← expectData "import accepts a slug at the 1024-byte bound"
+      ["import", slugAt, "--dir", slugAtDir] (fun j => jNat j "issues" == some 1),
+    ← expectErr "import discloses an over-bound slug"
+      ["import", slugOver, "--dir", slugOverDir] .forceRequired
+      (fun e => vioHasFieldLimit e "slug" 1024),
+    ← expectData "import --allow-large preserves an over-bound slug"
+      ["import", slugOver, "--dir", slugOverDir, "--allow-large"]
+      (fun j => jNat j "issues" == some 1 && discSays "imported verbatim" j),
+    ← expectData "an over-bound imported slug remains resolvable with its original bytes"
+      ["show", rep 1025, "--dir", slugOverDir]
+      (fun j => jStr j "id" == some (idOf "slug-source"))]
   -- 2. no .tl/ is left behind by a bounds refusal (checks run before init)
   o := o ++ [check "import: a bounds refusal leaves no freshly-created .tl/"
     (!(← (System.FilePath.mk dir2).pathExists)) s!"{dir2} exists after a refused import"]
@@ -7086,6 +7347,6 @@ def cliTests : IO (List Outcome) := do
     ++ (← cliShortIdTests) ++ (← cliSyncPostureTests) ++ (← cliClaimSyncTests)
     ++ (← cliReviewRegressionTests) ++ (← cliSyncTwoCloneTests) ++ (← cliSyncDegradeTests) ++ (← cliSyncRecoveryTests)
     ++ (← cliSyncFalseCleanTests) ++ (← cliLogSinceTests) ++ (← cliLogUntilTests) ++ (← cliLogTitleTests) ++ (← cliLogTimeTests) ++ (← cliDeferTests) ++ (← cliStealthTests) ++ (← cliListDeferredTests)
-    ++ (← cliListStatusTests) ++ (← cliListAssigneeTests) ++ (← cliListPriorityTests) ++ (← cliListBlockedTests) ++ (← cliListFacetComposeTests) ++ (← cliReadyFacetTests) ++ (← cliImportTests) ++ (← cliImportBoundsTests) ++ (← cliInitBoundaryTests) ++ (← cliShapePinTests) ++ (← cliBinaryTests) ++ (← cliGitEnvTests)
+    ++ (← cliListStatusTests) ++ (← cliListAssigneeTests) ++ (← cliListPriorityTests) ++ (← cliListBlockedTests) ++ (← cliListFacetComposeTests) ++ (← cliReadyFacetTests) ++ (← cliTextBoundaryTests) ++ (← cliInvalidArgvTests) ++ (← cliIssueListParityTests) ++ (← cliTitleSlugTests) ++ (← cliImportTests) ++ (← cliImportBoundsTests) ++ (← cliInitBoundaryTests) ++ (← cliShapePinTests) ++ (← cliBinaryTests) ++ (← cliGitEnvTests)
 
 end Tl.Tests

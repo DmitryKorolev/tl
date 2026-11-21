@@ -15,6 +15,7 @@ import Tl.Cli.Grammar
 namespace Tl.Cli
 
 open Tl.Store
+open Tl.Format (Slug Title)
 open Lean (Json)
 
 structure Argv where
@@ -103,6 +104,16 @@ where
           else .error (unknownFlagErr verb body)
       else
         go rest { acc with positionals := acc.positionals ++ [arg] }
+
+private def parseTitle (raw : String) : TlM Title :=
+  match Title.parse? raw with
+  | some title => pure title
+  | none => throw (usageErr Title.hint)
+
+private def parseSlug (raw : String) : TlM Slug :=
+  match Slug.parse? raw with
+  | some slug => pure slug
+  | none => throw (usageErr Slug.hint)
 
 private def globalVal : List String := ["dir", "color", "glyphs"]
 private def globalBool : List String := ["json", "skip-bad", "plain"]
@@ -209,7 +220,9 @@ def runVerb : List String → TlM CmdOut
     | "create" => do
       let a ← parse "create"
       -- positionals: <title>, optionally a trailing `-` (the stdin sentinel)
-      let (title, dashPos) ← MonadExcept.ofExcept (createPositionals a)
+      let (titleArg, dashPos) ← MonadExcept.ofExcept (createPositionals a)
+      let title ← parseTitle titleArg
+      let slug ← (a.get? "slug").mapM parseSlug
       let prio ← MonadExcept.ofExcept (priorityFlag a)
       let actor ← actorOf a
       -- ADR-0017 §8 description precedence: `--description <text>` is the body;
@@ -226,7 +239,7 @@ def runVerb : List String → TlM CmdOut
           let body ← readStdinText
           pure (if body.trimAscii.toString.isEmpty then none else some body)
         else pure descFlag
-      cmdCreate (a.get? "dir") title prio desc (a.get? "slug") actor
+      cmdCreate (a.get? "dir") title prio desc slug actor
         (a.getAll "blocked-by") (a.getAll "blocks") (a.getAll "parent") (a.getAll "related")
     | "ready" => do
       let a ← parse "ready"
@@ -324,13 +337,15 @@ def runVerb : List String → TlM CmdOut
         (boolFlagsOf "update" ++ globalBool) (repeatableFlagsOf "update") "update" rest)
       let tok ← MonadExcept.ofExcept (onePositional a "update" "an issue id")
       let prio ← MonadExcept.ofExcept (priorityFlag a)
-      let actor ← actorOf a
       MonadExcept.ofExcept (validateUpdateNotes (a.get? "notes") (a.get? "append-notes"))
+      let title ← (a.get? "title").mapM parseTitle
+      let slug ← (a.get? "slug").mapM parseSlug
+      let actor ← actorOf a
       let description ← if a.get? "description" == some "-" then
           some <$> readStdinText
         else pure (a.get? "description")
-      cmdUpdate (a.get? "dir") tok (a.get? "title") description
-        (a.get? "notes") (a.get? "append-notes") (a.get? "slug") prio actor
+      cmdUpdate (a.get? "dir") tok title description
+        (a.get? "notes") (a.get? "append-notes") slug prio actor
     | "parent" => do
       match rest with
       | "set" :: rest' => do

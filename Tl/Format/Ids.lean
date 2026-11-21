@@ -14,7 +14,9 @@ import Tl.Format.Codec
 
 namespace Tl.Format
 
+def idAffix : String := "tl-"
+
 /-- The display/reference form (`tl-` affix, ADR-0007). -/
-def displayId (bare : String) : String := "tl-" ++ bare
+def displayId (bare : String) : String := idAffix ++ bare
 
 end Tl.Format

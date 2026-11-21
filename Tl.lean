@@ -60,6 +60,7 @@ import Tl.Format.Time
 import Tl.Format.Version
 import Tl.Format.Codec
 import Tl.Format.Ids
+import Tl.Format.Fields
 import Tl.Store.Sys
 import Tl.Store.Paths
 import Tl.Store.Local

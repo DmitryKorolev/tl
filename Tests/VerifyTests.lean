@@ -354,6 +354,8 @@ private def policyTests : List Outcome :=
     -- than a single deletion that leaves every gate green.
     checkEq "the landmark set is pinned against a silent deletion"
       landmarkTheorems #[
+        `Tl.Format.Slug.ne_displayId,
+        `Tl.Cli.resolveToken_uniqueSlug,
         `Tl.Kernel.State.merge_comm,
         `Tl.Kernel.State.merge_assoc,
         `Tl.Kernel.State.merge_idem,

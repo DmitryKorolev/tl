@@ -14,6 +14,7 @@ chain (ADR-0013). (`--assignee` is reserved for the future assignee read
 filter, not provenance — ADR-0013 actor/assignee split.)
 -/
 import Tl.Cli.Project
+import Tl.Format.Fields
 import Tl.Sync.Ref  -- `runBounded`: a hung git-config/hostname must not wedge a verb
 
 namespace Tl.Cli
@@ -41,12 +42,15 @@ private def notFound (input : String) (what : String) : Tl.Error :=
     message := s!"no issue {what} '{input}' — check `tl list`, or use the full tl-… id"
     context := [("input", .str input)] }
 
+private def slugMatches (s : State) (slug : String) (i : IssueId) : Bool :=
+  ((s.issueData i).slug.value.getD none) == some slug
+
 /-- Resolve a positional issue token against a state (ADR-0007). -/
 def resolveToken (s : State) (tok : String) : Except Tl.Error IssueId :=
   -- the discriminator is case-insensitive like the rest of id input
   -- (ADR-0007: ids case-fold; a slug can never begin with tl-)
-  if tok.toLower.startsWith "tl-" then
-    let pref := normalizeIdToken (tok.drop 3 |>.toString)
+  if isIdToken tok then
+    let pref := normalizeIdToken (tok.drop idAffix.length |>.toString)
     if pref.isEmpty then
       .error (notFound tok "with id")
     else
@@ -55,13 +59,32 @@ def resolveToken (s : State) (tok : String) : Except Tl.Error IssueId :=
       | [] => .error (notFound tok "with id")
       | many => .error (ambiguous tok many)
   else
-    let slug := tok.toLower
-    let bySlug := s.presentIssues.filter (fun i =>
-      ((s.issueData i).slug.value.getD none) == some slug)
-    match bySlug with
+    match s.presentIssues.filter (slugMatches s tok.toLower) with
     | [i] => .ok i
     | [] => .error (notFound tok "with slug")
     | many => .error (ambiguous tok many)
+
+/-- A canonical slug resolves to its unique present owner. Slugs are not
+    globally unique under merge, so uniqueness is a premise of the lookup. -/
+theorem resolveToken_uniqueSlug (s : State) (slug : Slug) (i : IssueId)
+    (present : i ∈ s.presentIssues)
+    (owns : (s.issueData i).slug.value.getD none = some slug.value)
+    (unique : ∀ j ∈ s.presentIssues, (s.issueData j).slug.value.getD none = some slug.value → j = i) :
+    resolveToken s slug.value = .ok i := by
+  have filtered : s.presentIssues.filter (slugMatches s slug.value) = [i] := by
+    apply List.Perm.eq_singleton
+    apply (List.perm_ext_iff_of_nodup (List.Nodup.filter _ (State.presentIssues_nodup s))
+      (List.nodup_singleton i)).mpr
+    intro j
+    constructor
+    · intro hj
+      have ⟨hp, hm⟩ := List.mem_filter.mp hj
+      exact List.mem_singleton.mpr (unique j hp (beq_iff_eq.mp hm))
+    · intro hj
+      have heq := List.mem_singleton.mp hj
+      subst j
+      exact List.mem_filter.mpr ⟨present, beq_iff_eq.mpr owns⟩
+  simp only [resolveToken, slug.bare, Bool.false_eq_true, ↓reduceIte, slug.canonical, filtered]
 
 /-- The ADR-0013 actor chain. `repoDir` (the `--dir` override, when given) is where
     the git-config read runs via `git -C` — so under `--dir repoB` the actor comes
