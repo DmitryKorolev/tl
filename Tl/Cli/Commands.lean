@@ -2108,21 +2108,56 @@ def cmdUndefer (dirOverride : Option String) (tok : String) (actor : String) : T
                     else s!"Undeferred {displayId i}"
            notes := freshNotes ++ writeNotes ctx ++ (← Tl.Sync.autoSyncLocal d ctx.replica) }
 
+/-- The diagnostic uses the fold at the transaction's timestamp. For an
+    actual edge, endpoints in the same cyclic SCC give a return path for
+    that edge (`cycles_same_witness_iff` and `precCycles_same_witness_iff`).
+    Readiness reverses blocks edges and excludes closed prerequisites. -/
+private def addedEdgeCycleNote (s : State) (edge : Edge) : Option String := do
+  let (source, target, kind) := edge
+  unless decide (s.edges.Present edge) do none
+  let (label, repair, prerequisite) ← match kind with
+    | .Blocks => some ("blocks", s!"tl dep remove {displayId target} {displayId source}", source)
+    | .Parent => some ("parent", s!"tl parent remove {displayId target} {displayId source}", target)
+    | .Related => none
+  let present := s.presentIssues
+  let edges := s.presentEdges
+  let containing := fun witnesses : List (List IssueId) =>
+    witnesses.find? (fun members => members.contains source && members.contains target)
+  let (label, members) ←
+    if let some members := containing (State.cyclesFastWith present edges kind) then
+      some (label, members)
+    else
+      let rollup := s.effStatusAll
+      if State.effClosedWith rollup s prerequisite then none
+      else
+        let readiness := State.precCyclesFastWith rollup present edges s.parentEdgesFast s
+        (containing readiness).map (fun members => ("readiness", members))
+  return s!"edge between {displayId source} and {displayId target} closes a {label} cycle — undo this edge with `{repair}`. Members: {String.intercalate ", " (members.map displayId)}"
+
 def cmdDepAdd (dirOverride : Option String) (aTok bTok : String) (actor : String) : TlM CmdOut := do
   let (d, _, freshNotes) ← Tl.Sync.preWriteRefresh dirOverride
   let (ctx, parsed) ← transact d (some actor) 1 (fun ctx _ => do
     let s := ctx.loaded.state
     let a ← resolveToken s aTok
     let b ← resolveToken s bTok
-    .ok [.depAdd (b, a, EdgeKind.Blocks)])
-  let some (f, t, _) := parsed.head?.bind (fun p =>
-      match p.op with | .depAdd e => some e | _ => none)
-    | throw (.mk' .internal "dep add wrote no record — this is a bug in tl; please report it")
+    let edge : Edge := (b, a, .Blocks)
+    return if decide (s.edges.Present edge) then [] else [.depAdd edge])
+  let s := ctx.loaded.state
+  let a ← MonadExcept.ofExcept (resolveToken s aTok)
+  let b ← MonadExcept.ofExcept (resolveToken s bTok)
+  let status := if parsed.isEmpty then "noop" else "added"
+  let human :=
+    if parsed.isEmpty then s!"{displayId a} is already blocked by {displayId b} — nothing to do"
+    else s!"{displayId a} is now blocked by {displayId b}"
+  let cycleNote := parsed.head?.bind fun p => match p.op with
+    | .depAdd edge => addedEdgeCycleNote (Tl.Kernel.apply s p.kernelOp) edge
+    | _ => none
   return { data := Json.mkObj
-            [("type", Json.str "blocks"), ("from", Json.str (displayId f)),
-             ("to", Json.str (displayId t)), ("status", Json.str "added")]
-           human := s!"{displayId t} is now blocked by {displayId f}"
-           notes := freshNotes ++ writeNotes ctx ++ (← Tl.Sync.autoSyncLocal d ctx.replica) }
+            [("type", Json.str "blocks"), ("from", Json.str (displayId b)),
+             ("to", Json.str (displayId a)), ("status", Json.str status)]
+           human
+           notes := freshNotes ++ writeNotes ctx ++ cycleNote.toList
+             ++ (← Tl.Sync.autoSyncLocal d ctx.replica) }
 
 def cmdDepRemove (dirOverride : Option String) (aTok bTok : String) (actor : String) : TlM CmdOut := do
   let (d, _, freshNotes) ← Tl.Sync.preWriteRefresh dirOverride
@@ -2296,7 +2331,12 @@ def cmdParentSet (dirOverride : Option String) (childTok parentTok : String)
     if parsed.isEmpty then s!"{displayId child} is already under {displayId parent} — nothing to do"
     else s!"Moved {displayId child} under {displayId parent}"
       ++ (if replaced.isEmpty then "" else s!" (was under {String.intercalate ", " replaced})")
-  return { data, human, notes := freshNotes ++ writeNotes ctx ++ (← Tl.Sync.autoSyncLocal d ctx.replica) }
+  let added := parsed.findSome? fun p => match p.op with
+    | .depAdd edge => some edge
+    | _ => none
+  let cycleNote := added.bind (addedEdgeCycleNote v.state)
+  return { data, human, notes := freshNotes ++ writeNotes ctx ++ cycleNote.toList
+    ++ (← Tl.Sync.autoSyncLocal d ctx.replica) }
 
 /-- `tl parent remove <child> <parent>`: detach `<child>` from `<parent>` —
     retract that one parent edge if present, else a no-op (mirrors

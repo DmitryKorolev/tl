@@ -397,6 +397,61 @@ private def expectCycleRows (dir kind : String) (members : List (String × Strin
     return check name (matchingCycle && lines.contains s!"{kind} cycle" &&
       members.all (fun (id, title) => lines.contains s!"  tl-{id}  {title}")) out.human
 
+private def cliCycleWriteTests : IO (List Outcome) := do
+  let dir ← freshDir
+  let a ← mkIssue dir "first"
+  let b ← mkIssue dir "second"
+  let c ← mkIssue dir "unrelated"
+  let first := "tl-" ++ a
+  let second := "tl-" ++ b
+  let third := "tl-" ++ c
+  let edge (verb sub source target : String) := run' [verb, sub, source, target, "--dir", dir, "--actor", "t"]
+  let checkWrite (name kind repair : String) (result : Except Tl.Error CmdOut) :=
+    match result with
+    | .error e => check name false e.message
+    | .ok out =>
+      check name (out.notes.any fun note => note.contains s!"closes a {kind} cycle" &&
+        note.contains repair && note.contains first && note.contains second)
+        (String.intercalate "\n" out.notes)
+  let checkQuiet (name expected : String) (result : Except Tl.Error CmdOut) :=
+    match result with
+    | .error e => check name false e.message
+    | .ok out => check name (jStr out.data "status" == some expected && out.notes.isEmpty)
+      (out.data.compress ++ String.intercalate "\n" out.notes)
+  let noCycle ← edge "dep" "add" first second
+  let cycle ← edge "dep" "add" second first
+  let before ← run' ["log", "--since", "all", "--dir", dir]
+  let retry ← edge "dep" "add" second first
+  let after ← run' ["log", "--since", "all", "--dir", dir]
+  let nearby ← edge "dep" "add" third first
+  let self ← edge "dep" "add" third third
+  let selfCheck := match self with
+    | .error e => check "self block warns and remains added" false e.message
+    | .ok out => check "self block warns and remains added"
+      (jStr out.data "status" == some "added" &&
+        out.notes.any (fun n => n.contains "closes a blocks cycle" &&
+          n.contains s!"tl dep remove {third} {third}")) out.human
+  let _ ← edge "parent" "set" first second
+  let parent ← edge "parent" "set" second first
+  let mixDir ← freshDir
+  let epic ← mkIssue mixDir "epic"
+  let child ← mkIssue mixDir "child" ["--parent", "tl-" ++ epic]
+  let mixed ← run' ["dep", "add", "tl-" ++ child, "tl-" ++ epic, "--dir", mixDir, "--actor", "t"]
+  let count (out : Except Tl.Error CmdOut) := out.toOption.bind (jNat ·.data "count")
+  return [
+    checkQuiet "ordinary blocks edge has no cycle warning" "added" noCycle,
+    checkWrite "blocks cycle warns with exact repair order" "blocks" s!"tl dep remove {second} {first}" cycle,
+    checkQuiet "retrying a cyclic edge reports noop without another warning" "noop" retry,
+    check "retrying dep add appends no operation" ((count before).isSome && count before == count after),
+    checkQuiet "an edge touching a cyclic SCC without a return path has no warning" "added" nearby,
+    selfCheck,
+    checkWrite "parent cycle warns with exact repair order" "parent" s!"tl parent remove {second} {first}" parent,
+    match mixed with
+      | .error e => check "mixed deadlock warns" false e.message
+      | .ok out => check "mixed deadlock warns" (out.notes.any (fun n =>
+          n.contains "closes a readiness cycle" && n.contains s!"tl dep remove tl-{child} tl-{epic}"))
+          out.human]
+
 def cliDepTests : IO (List Outcome) := do
   let mut o : List Outcome := []
   let dir ← freshDir
@@ -7017,7 +7072,7 @@ private def cliReviewRegressionTests : IO (List Outcome) := do
 
 def cliTests : IO (List Outcome) := do
   return parsedListFacetTests ++ (← cliBasicTests) ++ (← cliWorkLoopTests) ++ (← cliCloseGuardTests)
-    ++ (← cliDepTests) ++ (← cliReparentTests) ++ (← cliResolutionTests) ++ (← cliUsageTests)
+    ++ (← cliDepTests) ++ (← cliCycleWriteTests) ++ (← cliReparentTests) ++ (← cliResolutionTests) ++ (← cliUsageTests)
     ++ (← cliReviewTests) ++ (← cliDescriptionTests) ++ (← cliUpdateDescriptionTests) ++ (← cliConsistencyTests)
     ++ (← cliReviewBatchTests) ++ (← cliReopenRollupTests) ++ (← cliFreeVerbTests) ++ (← cliRenderTests)
     ++ (← cliCopiedReplicaTests) ++ (← cliReadRefreshTests) ++ (← cliOrphanRefreshTests) ++ (← cliDegradedRefreshTests) ++ (← cliRefreshRefusalTests)
