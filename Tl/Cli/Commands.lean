@@ -845,13 +845,13 @@ structure ParsedListFacets where
   statusArgs : List String
   priorityArgs : List String
   staleArg : Option String
-  statuses : List Status
+  statuses : List EffectiveStatus
   priorities : List Nat
   staleWindow : Option Nat
 
 def parseListFacets (labels assignees statuses priorities : List String)
     (staleArg : Option String) : Except Tl.Error ParsedListFacets := do
-  let parsedStatuses ← statuses.mapM fun s => match statusOfWire? s with
+  let parsedStatuses ← statuses.mapM fun s => match EffectiveStatus.ofWire? s with
     | some st => pure st
     | none => .error (.mk' .usage
         s!"--status: '{sanitizeSingle s}' is not a status — use open, in_progress, done, or cancelled")
@@ -928,8 +928,8 @@ def cmdList (dirOverride : Option String) (limit : Nat) (tree showAll skipBad : 
   let sorted := applyFacets facets sorted
   let visible := if showAll || facetsBypassGate facets then sorted
     else sorted.filter (fun i => !v.effClosed i)
-  let openN := (sorted.filter (fun i => (v.issueData i).statusOf == .Open)).length
-  let inProg := (sorted.filter (fun i => (v.issueData i).statusOf == .InProgress)).length
+  let openN := (visible.filter (fun i => v.effStatus i == .Open)).length
+  let inProg := (visible.filter (fun i => v.effStatus i == .InProgress)).length
   -- the human summary always names which filters produced the shown rows (the JSON
   -- `count` already reflects them); a stable clause order, `me` echoed verbatim. The
   -- distinctive deferred/stale headlines and the `--all` open/in-progress breakdown
@@ -1156,7 +1156,7 @@ def whyFromView (v : View) (i : IssueId) : CmdOut := Id.run do
       [("id", Json.str (displayId x)),
        ("title", Json.str (sanitizeSingle (xd.title.value.getD ""))),
        ("status", Json.str (statusWire xd.statusOf)),
-       ("effectiveStatus", Json.str (statusWire (v.effStatus x))),
+       ("effectiveStatus", Json.str ((v.effStatus x).wire)),
        ("displayStatus", Json.str (displayState v x).word),
        ("priority", Json.num xd.priorityOf.val), ("isEpic", Json.bool (v.isEpic x))]
       ++ (match xd.deferUntilOf with
@@ -1172,7 +1172,7 @@ def whyFromView (v : View) (i : IssueId) : CmdOut := Id.run do
     Json.mkObj <|
       [("id", Json.str (displayId b)),
        ("status", Json.str (statusWire bd.statusOf)),
-       ("effectiveStatus", Json.str (statusWire (v.effStatus b))),
+       ("effectiveStatus", Json.str ((v.effStatus b).wire)),
        ("direct", Json.bool (direct.contains b))]
       ++ (match bd.title.value with
           | some t => [("title", Json.str (sanitizeSingle t))]
@@ -1209,7 +1209,7 @@ def cmdUnblocks (dirOverride : Option String) (tok : String) (skipBad : Bool) : 
     Json.mkObj <|
       [("id", Json.str (displayId b)),
        ("status", Json.str (statusWire bd.statusOf)),
-       ("effectiveStatus", Json.str (statusWire (State.effStatusWith v.rollup s b)))]
+       ("effectiveStatus", Json.str ((v.effStatus b).wire))]
       ++ (match bd.title.value with
           | some t => [("title", Json.str (sanitizeSingle t))]
           | none => []))
@@ -1297,7 +1297,7 @@ def cmdStats (dirOverride : Option String) (skipBad : Bool) : TlM CmdOut := do
   let notes ← cleanReadNotes v
   let s := v.state
   let issues := v.present
-  let byEff (st : Status) : Nat := (issues.filter (fun i => v.effStatus i == st)).length
+  let byEff (st : EffectiveStatus) : Nat := (issues.filter (fun i => v.effStatus i == st)).length
   let ready := (State.readyFast v.rollup s v.now).length
   let blocked := (issues.filter v.blocked).length
   let deferred := (issues.filter v.deferred).length
@@ -2007,13 +2007,19 @@ def cmdReopen (dirOverride : Option String) (tok : String) (actor : String) : Tl
     else .ok [.reopen i])
   let v := writeNow ctx parsed
   let i ← MonadExcept.ofExcept (resolveToken v.state tok)
-  let status := (v.state.issueData i).statusOf
-  let won := status == .Open
+  let storedStatus := (v.issueData i).statusOf
+  let effectiveStatus := v.effStatus i
+  let won := storedStatus == .Open
   let outcome := Json.mkObj [("outcome", Json.str (if won then "won" else "superseded")),
-    ("status", Json.str (statusWire status))]
-  let human := if parsed.isEmpty then s!"{displayId i} is already open"
-    else if won then s!"Reopened {displayId i}"
-    else s!"reopen of {displayId i} was superseded — the issue is {statusWire status}; inspect it with `tl show {displayId i}`"
+    ("status", Json.str effectiveStatus.wire)]
+  let human :=
+    if !won then
+      s!"reopen of {displayId i} was superseded — the issue is {effectiveStatus.wire}; inspect it with `tl show {displayId i}`"
+    else if effectiveStatus == .Done then
+      let lead := if parsed.isEmpty then s!"{displayId i}" else s!"Reopened {displayId i}, which"
+      s!"{lead} is done via child rollup. Reopen or add a child to reopen the epic."
+    else if parsed.isEmpty then s!"{displayId i} is already open"
+    else s!"Reopened {displayId i}"
   return { data := (issueObj v i).setObjVal! "reopen" outcome, human,
            notes := freshNotes ++ writeNotes ctx ++ (← Tl.Sync.autoSyncLocal d ctx.replica) }
 
@@ -2163,7 +2169,7 @@ def cmdDepCritical (dirOverride : Option String) (skipBad : Bool) : TlM CmdOut :
   let rows := ranked.map (fun (i, w) =>
     Json.mkObj
       [("id", Json.str (displayId i)), ("weight", jnum w),
-       ("status", Json.str (statusWire (v.effStatus i))),
+       ("status", Json.str ((v.effStatus i).wire)),
        ("title", Json.str (sanitizeSingle ((v.issueData i).title.value.getD "")))])
   let data := Json.mkObj [("items", Json.arr rows.toArray), ("count", jnum ranked.length)]
   let human :=

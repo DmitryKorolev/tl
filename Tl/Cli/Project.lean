@@ -378,11 +378,29 @@ def View.shortId (v : View) (i : IssueId) : String :=
   displayId (String.ofList (i.toList.take ((v.idx.shortLen[i]?).getD i.length)))
 /-- `decide (s.hasIssue i)` via the present-issue set (`contains_hashSetOf_present`). -/
 def View.has (v : View) (i : IssueId) : Bool := v.idx.presentH.contains i
-/-- `effStatusWith v.rollup s i` via the rollup hash (`getElem?_hashAssoc_amap`); the
-    `effectiveStatus` fallback is reached only for an id absent from the rollup. -/
-def View.effStatus (v : View) (i : IssueId) : Status := (v.idx.rollupH[i]?).getD (v.state.effectiveStatus i)
-/-- `effClosedWith v.rollup s i`. -/
-def View.effClosed (v : View) (i : IssueId) : Bool := Status.closed (v.effStatus i)
+/-- Status after epic rollup. Stored statuses retain the kernel's `Status`
+    type so CLI summaries and status filters cannot accidentally use them. -/
+structure EffectiveStatus where
+  private mk ::
+  value : Status
+  deriving DecidableEq, Repr
+
+def EffectiveStatus.Open : EffectiveStatus := ⟨.Open⟩
+def EffectiveStatus.InProgress : EffectiveStatus := ⟨.InProgress⟩
+def EffectiveStatus.Done : EffectiveStatus := ⟨.Done⟩
+def EffectiveStatus.Cancelled : EffectiveStatus := ⟨.Cancelled⟩
+
+def EffectiveStatus.ofWire? (raw : String) : Option EffectiveStatus :=
+  (statusOfWire? raw).map EffectiveStatus.mk
+
+def EffectiveStatus.wire (status : EffectiveStatus) : String := statusWire status.value
+
+/-- `effStatusWith v.rollup s i` via the rollup hash. The fallback is
+    reached only for an id absent from the rollup. -/
+def View.effStatus (v : View) (i : IssueId) : EffectiveStatus :=
+  ⟨(v.idx.rollupH[i]?).getD (v.state.effectiveStatus i)⟩
+
+def View.effClosed (v : View) (i : IssueId) : Bool := (v.effStatus i).value.closed
 /-- `provOf v.prov i` via the provenance hash. -/
 def View.provFor (v : View) (i : IssueId) : Prov := (v.idx.provH[i]?).getD {}
 /-- `kidsOfEdges v.pedges i` via the parent bucket (`getD_bucketBy`). -/
@@ -628,7 +646,7 @@ def issueObj (v : View) (i : IssueId) : Json :=
   Json.mkObj <|
     [("id", Json.str (displayId i)),
      ("status", Json.str (statusWire d.statusOf)),
-     ("effectiveStatus", Json.str (statusWire (v.effStatus i))),
+     ("effectiveStatus", Json.str ((v.effStatus i).wire)),
      ("priority", jnum d.priorityOf.val),
      ("isEpic", Json.bool (v.isEpic i)),
      ("ready", Json.bool (v.ready i)),
@@ -665,7 +683,7 @@ def issueRow (v : View) (i : IssueId) : Json :=
   Json.mkObj <|
     [("id", Json.str (displayId i)),
      ("status", Json.str (statusWire d.statusOf)),
-     ("effectiveStatus", Json.str (statusWire (v.effStatus i))),
+     ("effectiveStatus", Json.str ((v.effStatus i).wire)),
      ("priority", jnum d.priorityOf.val),
      ("isEpic", Json.bool (v.isEpic i)),
      ("ready", Json.bool (v.ready i)),
@@ -694,6 +712,6 @@ def issueLine (v : View) (i : IssueId) : String :=
     [if v.isEpic i then " [epic]" else "",
      if v.blocked i then " [blocked]" else "",
      deferFlag]
-  s!"{displayId i}  p{d.priorityOf.val}  {statusWire (v.effStatus i)}  {title}{flags}"
+  s!"{displayId i}  p{d.priorityOf.val}  {(v.effStatus i).wire}  {title}{flags}"
 
 end Tl.Cli

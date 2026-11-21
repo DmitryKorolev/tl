@@ -2366,6 +2366,40 @@ def cliReviewBatchTests : IO (List Outcome) := do
 
 /-- The free read/lifecycle verbs added in the agent-surface batch:
     reopen, stats, log. -/
+private def cliReopenRollupTests : IO (List Outcome) := do
+  let dir ← freshDir
+  let epic ← mkIssue dir "completed epic"
+  let child ← mkIssue dir "closed child" ["--parent", "tl-" ++ epic]
+  let close (id status : String) := run' ["close", "tl-" ++ id, "--as", status, "--dir", dir]
+  let reopen (id : String) := run' ["reopen", "tl-" ++ id, "--dir", dir]
+  let logCount (id : String) := do
+    let result ← run' ["log", "tl-" ++ id, "--since", "all", "--dir", dir]
+    return result.toOption.bind (jNat ·.data "count")
+  let checkReopen (name : String) (result : Except Tl.Error CmdOut)
+      (stored effective hint : String) (logDelta : Bool) :=
+    match result with
+    | .error e => check name false e.message
+    | .ok out =>
+      check name (jSub out.data "reopen" "outcome" == some "won" &&
+        jSub out.data "reopen" "status" == some effective &&
+        jStr out.data "status" == some stored && jStr out.data "effectiveStatus" == some effective &&
+        out.human.contains hint && logDelta) out.human
+  let _ ← close child "done"
+  let before ← logCount epic
+  let derived ← reopen epic
+  let after ← logCount epic
+  let _ ← close epic "cancelled"
+  let restored ← reopen epic
+  let reopenedChild ← reopen child
+  return [
+    checkReopen "reopening a rollup-done epic explains the no-op" derived "open" "done"
+      "Reopen or add a child" (before.isSome && after == before),
+    checkReopen "reopening a cancelled epic clears cancellation but preserves rollup" restored
+      "open" "done" "done via child rollup" true,
+    checkReopen "reopening a closed task reports open" reopenedChild "open" "open" "Reopened" true,
+    ← expectData "reopening the child reopens the epic by rollup" ["show", "tl-" ++ epic, "--dir", dir]
+      (fun j => jStr j "effectiveStatus" == some "open")]
+
 def cliFreeVerbTests : IO (List Outcome) := do
   let mut o : List Outcome := []
   let dir ← freshDir
@@ -3777,7 +3811,7 @@ def rowAccessorAgreementTests : List Outcome :=
       && (dh.priorityOf == ds.priorityOf)
       && (dh.deferUntilOf == ds.deferUntilOf)
       && (dh.title.value == ds.title.value)
-      && (v.effStatus i == State.effStatusWith rollup s i)
+      && ((v.effStatus i).value == State.effStatusWith rollup s i)
       && (v.effClosed i == State.effClosedWith rollup s i)
       && (v.isEpic i == !(State.kidsOfEdges pedges i).isEmpty)
       && (v.kids i == State.kidsOfEdges pedges i)
@@ -3821,7 +3855,7 @@ def readyRankedTests : List Outcome :=
   [ check "View.ofLoaded hoists its own state's rollup/present/data"
       (v.present == s.presentIssues
         && s.presentIssues.all (fun i =>
-             v.effStatus i == State.effStatusWith s.effStatusAll s i
+             (v.effStatus i).value == State.effStatusWith s.effStatusAll s i
              && (v.issueData i).statusOf == (s.issueData i).statusOf
              && (v.issueData i).priorityOf == (s.issueData i).priorityOf
              && (v.issueData i).labels.presentElements == (s.issueData i).labels.presentElements))
@@ -5353,6 +5387,31 @@ def cliListStatusTests : IO (List Outcome) := do
   o := o ++ [← expectData "list --status open excludes the rolled-up-done epic"
     ["list", "--status", "open", "--flat", "--dir", dir2, "--json"]
     (fun j => !(jArr j "items").any (fun r => jStr r "id" == some ("tl-" ++ epic)))]
+  let expectedList (name : String) (dir : String) (total openN inProgress doneN : Nat) :
+      IO Outcome := do
+    let list ← run' ["list", "--all", "--dir", dir]
+    let stats ← run' ["stats", "--dir", dir]
+    match list, stats with
+    | .ok rows, .ok counts =>
+      let items := jArr rows.data "items"
+      let count (status : String) :=
+        (items.filter (fun item => jStr item "effectiveStatus" == some status)).length
+      return check name (items.length == total &&
+        count "open" == openN && count "in_progress" == inProgress && count "done" == doneN &&
+        jNat counts.data "open" == some openN && jNat counts.data "inProgress" == some inProgress &&
+        jNat counts.data "done" == some doneN &&
+        (rows.human.splitOn "\n").contains
+          s!"Total: {total} issues ({openN} open, {inProgress} in progress)") rows.human
+    | .error e, _ | _, .error e => return check name false e.message
+  o := o ++ [← expectedList "list footer and stats agree on a done epic" dir2 2 0 0 2]
+  -- A live claim can become an epic when another write adds its first child.
+  -- Its effective status is open while the ordinary task remains in progress.
+  let claimedEpic ← mkIssue dir2 "claimed parent"
+  let claimedTask ← mkIssue dir2 "claimed task"
+  let _ ← run' ["claim", "tl-" ++ claimedEpic, "--dir", dir2, "--actor", "t"]
+  let _ ← run' ["claim", "tl-" ++ claimedTask, "--dir", dir2, "--actor", "t"]
+  let _ ← mkIssue dir2 "open child" ["--parent", "tl-" ++ claimedEpic]
+  o := o ++ [← expectedList "list footer and stats agree on mixed tree statuses" dir2 5 2 1 2]
   let humanRow ← (match ← run' ["list", "--status", "open", "--flat", "--dir", dir] with
     | .ok out => pure (check "list --status human summary names the facet"
         ((out.human.splitOn "filtered by status open").length > 1) out.human)
@@ -6960,7 +7019,7 @@ def cliTests : IO (List Outcome) := do
   return parsedListFacetTests ++ (← cliBasicTests) ++ (← cliWorkLoopTests) ++ (← cliCloseGuardTests)
     ++ (← cliDepTests) ++ (← cliReparentTests) ++ (← cliResolutionTests) ++ (← cliUsageTests)
     ++ (← cliReviewTests) ++ (← cliDescriptionTests) ++ (← cliUpdateDescriptionTests) ++ (← cliConsistencyTests)
-    ++ (← cliReviewBatchTests) ++ (← cliFreeVerbTests) ++ (← cliRenderTests)
+    ++ (← cliReviewBatchTests) ++ (← cliReopenRollupTests) ++ (← cliFreeVerbTests) ++ (← cliRenderTests)
     ++ (← cliCopiedReplicaTests) ++ (← cliReadRefreshTests) ++ (← cliOrphanRefreshTests) ++ (← cliDegradedRefreshTests) ++ (← cliRefreshRefusalTests)
     ++ (← cliAutoSyncTests) ++ (← cliPreWriteAbsorbTests)
     ++ (← cliDoctorSkewTests) ++ (← cliDoctorRoutingTests) ++ (← cliDoctorStaleTests) ++ (← cliClaimStealTests) ++ (← cliListStaleTests) ++ (← cliGitFloorTests) ++ (← cliLabelTests) ++ (← cliNoteTests) ++ (← cliDefaultLimitTests)

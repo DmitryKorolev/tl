@@ -111,12 +111,12 @@ inductive DState | ready | inProgress | blocked | deferred | done | cancelled
 deriving DecidableEq
 
 def displayState (v : View) (i : IssueId) : DState :=
-  match v.effStatus i with
+  match (v.effStatus i).value with
   | .Done => .done
   | .Cancelled => .cancelled
-  | _ =>
-    if (v.issueData i).statusOf == .InProgress then .inProgress
-    else if v.deferred i then .deferred
+  | .InProgress => .inProgress
+  | .Open =>
+    if v.deferred i then .deferred
     else if v.blocked i then .blocked
     else .ready
 
@@ -313,7 +313,7 @@ def styledWhy (st : Style) (v : View) (i : IssueId) (nodes : List IssueId)
       else s!"{id} is done; no remaining work."
   let reason := if v.isEpic i then
       s!"{id} is an unfinished epic; its remaining children must close."
-    else if (v.issueData i).statusOf == .InProgress then s!"{id} is in progress."
+    else if status == .InProgress then s!"{id} is in progress."
     else if v.deferred i then s!"{id} is deferred."
     else if v.blocked i then s!"{id} is blocked."
     else s!"{id} is ready."

@@ -297,7 +297,7 @@ def perfTests : IO (List Outcome) := do
                  (provenanceMap loaded.ops) s.edges.adds.toList s.edges.removed.toList }
     let row ← bench 1200 (fun _ =>
       present.foldl (fun acc i =>
-        acc + (v.issueData i).priorityOf.val + (v.effStatus i).toNat
+        acc + (v.issueData i).priorityOf.val + (v.effStatus i).value.toNat
         + (if v.isEpic i then 1 else 0) + (if v.ready i then 1 else 0)
         + (if v.blocked i then 1 else 0) + (if v.deferred i then 1 else 0)
         + (v.blockers i).length + (v.dependents i).length
