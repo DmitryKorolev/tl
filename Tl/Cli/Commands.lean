@@ -1238,9 +1238,10 @@ def cmdDepCycles (dirOverride : Option String) (skipBad : Bool) : TlM CmdOut := 
   -- diagnosed by that row; only genuinely mixed deadlocks add a readiness row
   let readiness := (State.precCyclesFastWith v.rollup v.present v.edges v.pedges s).filter
     (fun w => !structural.contains w)
-  let rows := blocksCycles.map (entry "blocks")
-    ++ parentCycles.map (entry "parent")
-    ++ readiness.map (entry "readiness")
+  let witnesses := blocksCycles.map ("blocks", ·)
+    ++ parentCycles.map ("parent", ·)
+    ++ readiness.map ("readiness", ·)
+  let rows := witnesses.map fun (kind, issues) => entry kind issues
   -- the repair verb differs by kind: blocks edges are retracted with
   -- `dep remove`, parent edges with `parent remove`/`parent set`. A witness
   -- contributes the kinds of its *own* cycle relation, not of every present
@@ -1270,7 +1271,12 @@ def cmdDepCycles (dirOverride : Option String) (skipBad : Bool) : TlM CmdOut := 
         | true, false => "break each with `tl dep remove`"
         | false, true => "break each with `tl parent remove` (or move a member with `tl parent set`)"
         | _, _ => "break blocks edges with `tl dep remove` and parent edges with `tl parent remove` (or `tl parent set`)"
-      s!"{rows.length} cycle(s) — {hint}"
+      let details := witnesses.map fun (kind, issues) =>
+        let members := issues.map fun i =>
+          let title := sanitizeSingle ((v.issueData i).title.value.getD "(untitled)")
+          s!"  {displayId i}  {title}"
+        String.intercalate "\n" (s!"{kind} cycle" :: members)
+      String.intercalate "\n" (s!"{witnesses.length} cycle(s) — {hint}" :: details)
   return { data := listPayload "cycles" rows.length rows
            human
            notes }

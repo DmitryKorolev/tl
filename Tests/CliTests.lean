@@ -381,6 +381,22 @@ def cliCloseGuardTests : IO (List Outcome) := do
     (fun j => jStr j "effectiveStatus" == some "cancelled")]
   return o
 
+private def expectCycleRows (dir kind : String) (members : List (String × String)) :
+    IO Outcome := do
+  let name := s!"{kind} cycle shows the same members in human and JSON output"
+  match ← run' ["dep", "cycles", "--dir", dir] with
+  | .error e => return check name false e.message
+  | .ok out =>
+    let ids := members.map fun (id, _) => "tl-" ++ id
+    let cycles := jArr out.data "cycles"
+    let matchingCycle := cycles.any fun c =>
+      jStr c "kind" == some kind &&
+      let actual := (jArr c "issues").filterMap (·.getStr?.toOption)
+      actual.length == ids.length && ids.all actual.contains
+    let lines := out.human.splitOn "\n"
+    return check name (matchingCycle && lines.contains s!"{kind} cycle" &&
+      members.all (fun (id, title) => lines.contains s!"  tl-{id}  {title}")) out.human
+
 def cliDepTests : IO (List Outcome) := do
   let mut o : List Outcome := []
   let dir ← freshDir
@@ -421,6 +437,9 @@ def cliDepTests : IO (List Outcome) := do
            (out.human == "no cycles") out.human)
        | .error e => pure { name := "dep cycles no-cycles human", passed := false,
                             msg := e.message })]
+  let self ← mkIssue ndir "Self\nloop"
+  let _ ← run' ["dep", "add", "tl-" ++ self, "tl-" ++ self, "--dir", ndir, "--actor", "t"]
+  o := o ++ [← expectCycleRows ndir "blocks" [(self, sanitizeSingle "Self\nloop")]]
   -- a cycle: A blocked by B, B blocked by A
   let _ ← run' ["dep", "add", "tl-" ++ a, "tl-" ++ b, "--dir", dir, "--actor", "t"]
   let _ ← run' ["dep", "add", "tl-" ++ b, "tl-" ++ a, "--dir", dir, "--actor", "t"]
@@ -436,6 +455,7 @@ def cliDepTests : IO (List Outcome) := do
                && jNat c "cycles" == some 1 && (jStr c "message").any (·.contains "tl dep cycles"))),
      ← expectData "neither cycle member is ready" ["ready", "--dir", dir]
       (fun j => jNat j "count" == some 0)]
+  o := o ++ [← expectCycleRows dir "blocks" [(a, "A"), (b, "B")]]
   -- the human repair hint is kind-aware. Blocks-only witnesses teach
   -- `dep remove` and must not mention the parent verbs
   o := o ++ [← (match ← run' ["dep", "cycles", "--dir", dir] with
@@ -477,6 +497,7 @@ def cliDepTests : IO (List Outcome) := do
              && (out.human.splitOn "tl parent set").length > 1
              && (out.human.splitOn "tl dep remove").length == 1) out.human)
        | .error e => pure { name := "dep cycles hint (parent)", passed := false, msg := e.message })]
+  o := o ++ [← expectCycleRows pdir "parent" [(p1, "P1"), (p2, "P2")]]
   -- a blocks cycle beside the parent cycle: the hint teaches both verbs
   let p3 ← mkIssue pdir "P3"
   let p4 ← mkIssue pdir "P4"
@@ -504,6 +525,7 @@ def cliDepTests : IO (List Outcome) := do
            ((out.human.splitOn "tl dep remove").length > 1
              && (out.human.splitOn "tl parent remove").length > 1) out.human)
        | .error e => pure { name := "dep cycles hint (readiness)", passed := false, msg := e.message })]
+  o := o ++ [← expectCycleRows rdir "readiness" [(re, "R epic"), (rc, "R child")]]
   -- a readiness witness is not always mixed-kind (`precCycles`: pure-blocks or
   -- mixed): blocks 2-cycles A↔B and B↔C with C closed leave one structural
   -- witness {A,B,C} but a pure-blocks precedence cycle {A,B} — a distinct node
