@@ -49,8 +49,9 @@ CLI direction is pinned (and the inverse of the edge order): `tl dep add A B`
 means *A is blocked by B* — A is the dependent, B the prerequisite — i.e. it adds
 the edge `from=B, to=A`. This matches `tl create A --blocked-by B`
 (subject-first, blocker-second). Because the command is named after `blocks` yet
-the args read "blocked-by", the CLI always echoes the result in words ("A is
-now blocked by B") and `--help` names the positionals `<id> <blocked-by>`. A
+the args read "blocked-by", the CLI echoes the outcome ("A is now blocked by B"
+or "A is already blocked by B"). `--help` names the positionals
+`<id> <blocked-by>`. A
 leaf may carry both a `parent` and `blocks` edges — the two graphs are
 independent (a subtask can be blocked by a sibling), and `dep cycles` /
 `ready`/`list` surface the cycle/blocked conditions across both.
@@ -61,9 +62,10 @@ The edge OR-Set may contain a cycle after a merge — allowed and expected.
 `ready` is defined and proved total over arbitrary (cyclic, dangling) graphs
 (ADR-0004): an issue trapped in an unresolved cycle is simply not ready, and
 `tl dep cycles` reports the cycle so an agent breaks it with `dep remove` (a
-normal operation, not error recovery). A *local courtesy* check may warn when a
-single replica's own `dep add` would obviously close a cycle, but it cannot be
-the guarantee — merges bypass it. `dep cycles` reports per kind: a `blocks`
+normal operation, not error recovery). A *local courtesy* warning after
+`dep add` or `parent set` names the cycle if the newly added edge participates
+in one in the transaction's resulting state. A later merge can introduce
+other cycles. `dep cycles` reports a `blocks`
 cycle (mutual blocking — nothing in it is ready) and a `parent` cycle (an epic
 that is its own ancestor) are distinct, separately-reported conditions, plus the
 mixed-kind `≺` readiness deadlocks (Theorem additions); `related` is symmetric,

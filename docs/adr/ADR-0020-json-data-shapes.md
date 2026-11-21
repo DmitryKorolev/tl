@@ -182,13 +182,15 @@ re-deferring to the identical instant, or undeferring an undeferred issue,
 appends nothing and still echoes the issue — the JSON carries no
 applied-vs-noop marker (the human line words the difference).
 
-**`tl reopen <id> --json`** — the reopened issue (echo, exactly as `create`):
-`status` back to `open`, `closeResolution` and `closedAt` absent, any
-holdover `assignee` cleared. The no-op is value equality, deliberately not
-just `status == open`: only an issue that is already open with no
-`closeResolution` and no assignee appends nothing (same echo either way) — a
-merge-materialized open-but-assigned issue still gets a real reopen that
-clears the assignee.
+**`tl reopen <id> --json`** echoes the issue with a
+`reopen: {outcome, status}` object. A successful reopen sets the stored status
+to `open` and clears the resolution, close time, and assignee. An issue already
+in that state appends nothing and reports `outcome: "won"`. If the folded
+stored status differs from `open`, the outcome is `"superseded"`. The nested `reopen.status`
+reports the effective status after rollup. An epic whose children are all
+closed can still be effectively `done` after reopening its stored status.
+The human output explains how reopening or adding a child reopens the epic
+by rollup.
 
 **`tl dep add / dep remove --json`** — a relationship ack in the pinned edge
 orientation (`from` blocks `to`; for `parent`, `from` is the parent —
@@ -201,8 +203,10 @@ ADR-0003):
 } }
 ```
 
-(`"status": "removed"` for `dep remove`; a remove that observed no live tags
-still succeeds — add-wins semantics — with `"status": "noop"`.)
+A removal reports `"status": "removed"`. Adding an already-present edge or
+removing an edge with no observed live tags succeeds with `"status": "noop"`
+and appends nothing. An addition that closes a cycle includes a note naming
+the cycle and the removal command.
 
 **`tl dep relate / dep unrelate --json`** — the relationship ack with
 `type: "related"`. `from`/`to` echo the *argument* order; the stored edge is
@@ -408,7 +412,8 @@ thm 6), one entry per witness:
 ```
 
 `kind` is `blocks` | `parent` | `readiness` (the `≺`-deadlock report, which
-may mix kinds). `issues` is the SCC's members, sorted — the canonical witness.
+may mix kinds). `issues` contains the sorted SCC members. The human output
+lists the same members with their titles and provides repair guidance.
 
 **`tl doctor --json`** — checks are *data*: a doctor that finds problems
 still exits `0` with `ok: true` (the command succeeded; the findings are its
