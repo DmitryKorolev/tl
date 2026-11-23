@@ -12,6 +12,7 @@ import Tests.CodecTests
 import Tests.SysTests
 import Tests.StoreTests
 import Tests.CliTests
+import Tests.CliModelTests
 import Tests.CrashTests
 import Tests.CrossTests
 import Tests.SanitizeTests
@@ -61,6 +62,7 @@ unsafe def testGroups : List TestGroup := [
   { id := "init-crash", label := "Replica and stealth recovery after an interrupted init", run := fun _ => initCrashTests },
   { id := "import-crash", label := "Bulk import recovery after interrupted persistence", run := fun _ => importCrashTests },
   { id := "refresh-crash", label := "Read-refresh recovery after interrupted persistence", run := fun _ => refreshCrashTests },
+  { id := "cli-model", label := "Generated CLI histories checked against the kernel", run := fun _ => CliModel.cliModelTests },
   { id := "cycle-evidence", label := "Cycle evidence across graph reports and writes", run := fun _ => cliCycleEvidenceTests },
   { id := "cli", label := "CLI contract: verbs, guards, envelope, exit codes", run := fun _ => cliTests },
   { id := "cross", label := "Cross-checks: encoding order, compiled kernel vs spec", run := fun _ => pure (crossTests) },
