@@ -373,6 +373,7 @@ private def policyTests : List Outcome :=
         `Tl.Sync.quarantine_merge_idem,
         `Tl.Sync.quarantine_survives_merge,
         `Tl.Sync.excludesDamage_after_merge,
+        `Tl.Store.assembleRecords_order,
         `Tl.Store.committedEnd_prefix,
         `Tl.Store.completeLines_trim_append,
         `Tl.Sync.unionLines_mem_iff,

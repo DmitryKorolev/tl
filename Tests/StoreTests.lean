@@ -291,6 +291,17 @@ def storeWriteTests : IO (List Outcome) := do
   let clockAfter ← IO.FS.readFile (root / ".tl" / "local" / "clock")
   outcomes := outcomes ++
     [check "no-op leaves the clock file untouched" (clockBefore == clockAfter)]
+  let tooMany ← runTl (transact d none 1 (fun ctx stamps => do
+    let first ← buildCreate "over budget" ctx stamps
+    return first ++ first))
+  let segAtEnd ← IO.FS.readFile (d.absOf (d.relSegment fixedReplica))
+  let clockAtEnd ← IO.FS.readFile (d.absOf d.relClock)
+  outcomes := outcomes ++ [
+    check "short stamp budget refuses the whole transaction"
+      (match tooMany with
+       | .error err => err.code == .internal && err.message.contains "2 records for 1 stamps" &&
+           segAtEnd == segBefore && clockAtEnd == clockBefore
+       | .ok _ => false)]
   return outcomes
 
 /-- The product policy and failure aftermath through public Store functions.

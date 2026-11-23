@@ -89,15 +89,41 @@ def mintStamps (replicaVal : Nat) (clock0 : Hlc) (now : Nat) (n : Nat) :
   -- stamp i pairs with wireOp i and the HLCs stay ascending (`transact`)
   return (stamps.reverse, clock)
 
-/-- The locked critical section (ADR-0015 §1). `build` receives the state and
-    `nStamps` fresh stamps and returns the records to append — at most one
-    per stamp (fewer is fine: an idempotent re-close appends none); a guard
-    refusal aborts before appending mutation records. On success, returns the
-    context, appended records, and decision made against that same state. -/
-def transactDeciding {α : Type} (d : Dirs) (actor : Option String) (nStamps : Nat)
-    (build : TxContext → List Stamp → Except Tl.Error (List WireOp × α))
-    (timeoutMs : Nat := defaultLockTimeoutMs)
-    (syncMechanism : Sys.SyncMechanism := Sys.sync) :
+/-- Pair planned operations with stamps in mint order, refusing a short budget. -/
+def assembleRecords (actor : Option String) (ops : List WireOp) (stamps : List Stamp) :
+    Except Tl.Error (List ParsedOp) :=
+  if ops.length > stamps.length then
+    .error (.mk' .internal s!"transact built {ops.length} records for {stamps.length} stamps")
+  else
+    .ok (List.zipWith (fun op stamp =>
+      ({ v := op.recordVersion, op, stamp, actor } : ParsedOp)) ops stamps)
+
+/-- Successful assembly records every operation in order and consumes exactly
+    the corresponding prefix of the minted stamps. -/
+theorem assembleRecords_order (actor : Option String) (ops : List WireOp)
+    (stamps : List Stamp) (records : List ParsedOp)
+    (h : assembleRecords actor ops stamps = .ok records) :
+    records.map ParsedOp.op = ops ∧ records.map ParsedOp.stamp = stamps.take ops.length := by
+  unfold assembleRecords at h
+  split at h
+  · contradiction
+  · rename_i enough
+    cases h
+    have fits : ops.length ≤ stamps.length := Nat.le_of_not_gt enough
+    clear enough
+    induction ops generalizing stamps with
+    | nil => exact ⟨rfl, rfl⟩
+    | cons op ops ih =>
+      cases stamps with
+      | nil => exact (Nat.not_succ_le_zero _ fits).elim
+      | cons stamp stamps =>
+        obtain ⟨hOps, hStamps⟩ := ih stamps (Nat.le_of_succ_le_succ fits)
+        exact ⟨congrArg (op :: ·) hOps, congrArg (stamp :: ·) hStamps⟩
+
+private def transactLocked {α : Type} (d : Dirs) (actor : Option String)
+    (prepare : TxContext → Except Tl.Error
+      (Nat × (List Stamp → Except Tl.Error (List WireOp × α))))
+    (timeoutMs : Nat) (syncMechanism : Sys.SyncMechanism) :
     TlM (TxContext × List ParsedOp × α) := do
   withStoreLock d .mutation (timeoutMs := timeoutMs) fun held => do
     let replica ← loadOrMintReplica d held
@@ -147,21 +173,35 @@ def transactDeciding {α : Type} (d : Dirs) (actor : Option String) (nStamps : N
     let some replicaVal := replica.toNat?
       | throw (.mk' .internal
           "replica id failed to decode after validation — this is a bug in tl; please report it")
+    let (nStamps, build) ← MonadExcept.ofExcept (prepare ctx)
     let (stamps, clockN) ← mintStamps replicaVal clock0 now nStamps
-    let (wireOps, decision) ← match build ctx stamps with
-      | .ok ws => pure ws
-      | .error e => throw e
-    if wireOps.length > stamps.length then
-      throw (.mk' .internal
-        s!"transact built {wireOps.length} records for {stamps.length} stamps")
-    let parsed := List.zipWith (fun w st =>
-        ({ v := w.recordVersion, op := w, stamp := st, actor } : ParsedOp))
-      wireOps stamps
+    let (wireOps, decision) ← MonadExcept.ofExcept (build stamps)
+    let parsed ← MonadExcept.ofExcept (assembleRecords actor wireOps stamps)
     unless parsed.isEmpty do
       let ownBytes := ((segs.find? (·.replicaId == replica.id)).map (·.bytes)).getD ByteArray.empty
       appendOwn d held replica.id (parsed.map renderLine) ownBytes syncMechanism
       persistClock d held clockN syncMechanism
     return (ctx, parsed, decision)
+
+/-- For writes that need stamps to build their operations. The build may
+    use fewer stamps than its fixed budget and may refuse before appending. -/
+def transactDeciding {α : Type} (d : Dirs) (actor : Option String) (nStamps : Nat)
+    (build : TxContext → List Stamp → Except Tl.Error (List WireOp × α))
+    (timeoutMs : Nat := defaultLockTimeoutMs)
+    (syncMechanism : Sys.SyncMechanism := Sys.sync) :
+    TlM (TxContext × List ParsedOp × α) :=
+  transactLocked d actor (fun ctx => .ok (nStamps, build ctx)) timeoutMs syncMechanism
+
+/-- For writes whose operations can be decided before stamping. Plan once
+    under the mutation lock and mint exactly one stamp per planned operation. -/
+def transactPlanned {α : Type} (d : Dirs) (actor : Option String)
+    (plan : TxContext → Except Tl.Error (List WireOp × α))
+    (timeoutMs : Nat := defaultLockTimeoutMs)
+    (syncMechanism : Sys.SyncMechanism := Sys.sync) :
+    TlM (TxContext × List ParsedOp × α) :=
+  transactLocked d actor (fun ctx => do
+    let (ops, decision) ← plan ctx
+    return (ops.length, fun _ => .ok (ops, decision))) timeoutMs syncMechanism
 
 /-- For callers that only need the appended records. Both forms share the lock,
     stamp budget, and durability sequence. -/
