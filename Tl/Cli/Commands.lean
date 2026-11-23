@@ -2925,26 +2925,23 @@ def cmdDoctor (dirOverride : Option String) (sync : Bool) : TlM CmdOut := do
                      ("pulled", Json.bool r.pulled)]
         | none => [])
     ++ [("message", Json.str syncMsg)], false)
-  -- The marker keys off the ref OID. An externally removed cache segment
-  -- can stay absent until the next refresh. Extra local lines are valid and
-  -- may be unpublished operations from a previous replica identity.
+  -- Inspect the current pinned tip. An interrupted refresh can leave the
+  -- previous marker intact, even though that marker's lines are all on disk.
   let refMarkRow ← try
-      let mark ← loadRefMark d
-      -- An incomplete refresh may have left a marker for a previous tip.
-      let inspectTip ← if own.isNone && !(← isStealth d) && (← Tl.Sync.inGitRepo d) then
-          Tl.Sync.refTip d
-        else pure mark
-      match inspectTip with
+      let marker ← loadRefMark d
+      let current ← if ← isStealth d then pure none
+        else if ← Tl.Sync.inGitRepo d then Tl.Sync.refTip d
+        else pure none
+      match current.orElse (fun _ => marker) with
       | none => pure (Json.mkObj [("name", Json.str "refMark"), ("status", Json.str "ok")], false)
       | some mark =>
         let refSegs ← Tl.Sync.readRefAt d mark
         let (diskSegs, _) ← readSegments d
-        let ownId := own.map (·.id)
         let diskIndex := diskSegs.foldl (fun index segment =>
           index.insert segment.replicaId segment.bytes) ({} : Std.HashMap String ByteArray)
         let stale := refSegs.filter (fun rs =>
           let bytes := diskIndex[rs.replicaId]?.getD .empty
-          ownId != some rs.replicaId && bytes != rs.bytes &&
+          bytes != rs.bytes &&
             !(Tl.Sync.recoveryDelta (completeLines bytes) (completeLines rs.bytes)).isEmpty)
         pure (Json.mkObj
           [("name", Json.str "refMark"),

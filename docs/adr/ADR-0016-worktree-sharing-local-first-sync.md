@@ -309,5 +309,13 @@ When a restored worktree lacks its replica identity, refresh preserves existing
 segments. It records the shared tip only when every received complete line is
 accounted for. Both reads and explicit sync disclose an incomplete refresh.
 Run `tl init` to establish a new identity, then `tl sync` to reconcile the
-preserved segments. Doctor checks the current shared tip while the replica identity is absent,
-including when a marker from an earlier refresh is still present.
+preserved segments. Doctor checks the current shared tip for missing complete
+lines, including when a previous marker still covers every previously read
+line. A known replica can repair missing lines with `tl sync`.
+
+After an interrupted foreign replacement or own append, the previous marker
+remains until refresh accounts for every complete line in the inspected tip.
+The next read can repeat materialization. A stop after marker replacement
+leaves the complete materialization, even if the cache still needs rebuilding.
+The subprocess tests stop at each of those boundaries and verify both read
+retry and explicit repair.

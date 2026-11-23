@@ -226,7 +226,8 @@ private def streamingSupervisorTests : IO (List Outcome) := do
 private def runnerCommandTests : IO (List Outcome) := do
   let expected := ["hermetic", "imports", "verify", "verify-loaded", "hlc", "hlc-roundtrip",
     "hlc-monotone", "crockford", "crockford-roundtrip", "record", "errors", "sha256", "time",
-    "codec", "sys", "store", "dependency-crash", "cycle-evidence", "cli", "cross", "cross-evidence", "sanitize", "grammar",
+    "codec", "sys", "store", "dependency-crash", "init-crash", "import-crash", "refresh-crash",
+    "cycle-evidence", "cli", "cross", "cross-evidence", "sanitize", "grammar",
     "doc-grammar", "release-identity", "release-plan", "release-tool", "shell-inventory",
     "verifier-process", "verifier-mutations", "verifier-command", "installer-command",
     "installer-branches", "installer-branch-mutations", "installer-process",

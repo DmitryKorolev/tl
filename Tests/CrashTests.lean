@@ -113,4 +113,214 @@ def dependencyCrashTests : IO (List Outcome) := do
         IO.FS.removeDirAll root
   return rows
 
+private def requiredString (data : Json) (key : String) : IO String := do
+  let some value := jStr data key
+    | throw (IO.userError s!"fixture returned no {key}: {data.compress}")
+  return value
+
+private def readFileIfPresent (path : System.FilePath) : IO (Option String) := do
+  if ← path.pathExists then some <$> IO.FS.readFile path else pure none
+
+def importCrashTests : IO (List Outcome) := do
+  let root ← IO.FS.createTempDir
+  try
+    let input := root / "source.jsonl"
+    IO.FS.writeFile input "{\"id\":\"a\",\"title\":\"imported\",\"labels\":[\"example\"]}\n"
+    let runArgs (dir : System.FilePath) := ["--dir", dir.toString, "--json"]
+    let importArgs (dir : System.FilePath) := ["import", input.toString] ++ runArgs dir
+    let baseline := root / "uninterrupted"
+    let baselineReport ← requireData (importArgs baseline)
+    let seed ← requiredString baselineReport "replica"
+    let baselineDirs := Dirs.ofStatePath baseline.toString
+    let expected ← IO.FS.readBinFile (baselineDirs.absOf (baselineDirs.relSegment seed))
+    let expectedList ← requireData (["list", "--all"] ++ runArgs baseline)
+    let mut rows := []
+    for name in ["ignore", "clock", "replica", "seed replace", "seed append"] do
+      let dir := root / name
+      let d := Dirs.ofStatePath dir.toString
+      let seedRel := d.relSegment seed
+      let append := name == "seed append"
+      let target := match name with
+        | "ignore" => d.tlRel ++ "/.gitignore"
+        | "clock" => d.relClock
+        | "replica" => d.relReplica
+        | _ => seedRel
+      if append then
+        let _ ← requireData (["init"] ++ runArgs dir)
+        IO.FS.createDirAll d.logPath
+        IO.FS.writeBinFile (d.absOf seedRel) (joinLines ((completeLines expected).take 1))
+      let stopped ← interrupted (if append then "append" else "replace") target
+        (importArgs dir ++ if append then ["--force"] else [])
+      let ignoreAtStop ← readFileIfPresent (d.absOf (d.tlRel ++ "/.gitignore"))
+      let clockAtStop ← readFileIfPresent (d.absOf d.relClock)
+      let replicaAtStop ← readFileIfPresent (d.absOf d.relReplica)
+      let seedAtStop ← (readSegment d seed).run
+      let committed := name == "seed replace" || append
+      rows := rows ++ [
+        check s!"import {name}: interruption leaves the expected committed files"
+          (stopped.exitCode == crashExit && stopped.stdout.isEmpty && ignoreAtStop == some "*\n" &&
+            (clockAtStop.isSome == (name != "ignore")) &&
+            (replicaAtStop.isSome == (committed || name == "replica")) &&
+            (match seedAtStop with
+              | .ok bytes => bytes == (if committed then expected else ByteArray.empty)
+              | .error _ => false)) (clipped stopped)]
+      let retry ← cli (importArgs dir)
+      if committed then
+        let err := (jsonOut retry).bind (jGet · "error")
+        rows := rows ++ [check s!"import {name}: ordinary retry teaches the force override"
+          (retry.exitCode != 0 && err.bind (jStr · "code") == some "force-required" &&
+            (err.bind (jStr · "message")).any (·.contains "--force")) (clipped retry)]
+        let _ ← requireData (importArgs dir ++ ["--force"])
+      else
+        rows := rows ++ [check s!"import {name}: ordinary retry completes the import"
+          ((successfulData retry).any (fun data => jStr data "replica" == some seed)) (clipped retry)]
+      let final ← IO.FS.readBinFile (d.absOf seedRel)
+      let finalList ← requireData (["list", "--all"] ++ runArgs dir)
+      let finalReplica ← readFileIfPresent (d.absOf d.relReplica)
+      let comparable (j : Json) := jArr j "items"
+      rows := rows ++ [check s!"import {name}: retry converges to the uninterrupted seed"
+        (final == expected && comparable finalList == comparable expectedList &&
+          replicaAtStop.all (fun id => finalReplica == some id))]
+    return rows
+  finally
+    IO.FS.removeDirAll root
+
+def initCrashTests : IO (List Outcome) := do
+  let root ← IO.FS.createTempDir
+  try
+    let mut rows := []
+    for stage in ["ignore", "stealth", "clock", "replica", "primer"] do
+      let dir := root / stage
+      let d := Dirs.ofStatePath dir.toString
+      let args := ["--dir", dir.toString, "--json"]
+      let target := match stage with
+        | "ignore" => d.tlRel ++ "/.gitignore"
+        | "stealth" => d.relStealth
+        | "clock" => d.relClock
+        | "replica" => d.relReplica
+        | _ => d.tlRel ++ "/README.md"
+      let stopped ← interrupted "replace" target (["init", "--stealth"] ++ args)
+      let hadReplica ← readFileIfPresent (d.absOf d.relReplica)
+      let hadClock ← readFileIfPresent (d.absOf d.relClock)
+      let hadStealth ← readFileIfPresent (d.absOf d.relStealth)
+      let hadPrimer ← (d.absOf (d.tlRel ++ "/README.md")).pathExists
+      let ignore ← readFileIfPresent (d.absOf (d.tlRel ++ "/.gitignore"))
+      let retry ← requireData (["init"] ++ (if stage == "ignore" then ["--stealth"] else []) ++ args)
+      let replica ← requiredString retry "replica"
+      let verify ← requireData (["init"] ++ args)
+      let refused ← cli (["sync"] ++ args)
+      rows := rows ++ [
+        check s!"init {stage}: the interruption leaves exactly the expected prefix"
+          (stopped.exitCode == crashExit && stopped.stdout.isEmpty && ignore == some "*\n" &&
+            hadStealth.isSome == (stage != "ignore") &&
+            hadClock.isSome == (["clock", "replica", "primer"].contains stage) &&
+            hadReplica.isSome == (["replica", "primer"].contains stage) &&
+            hadPrimer == (stage == "primer")) (clipped stopped),
+        check s!"init {stage}: retry completes the same stealth identity"
+          (hadReplica.all (fun before => before == replica ++ "\n") &&
+            jGet retry "created" == some (Json.bool hadReplica.isNone) &&
+            jStr verify "replica" == some replica && jGet verify "stealth" == some (Json.bool true) &&
+            ((jsonOut refused).bind (jGet · "error")).any
+              (fun err => jStr err "code" == some "stealth-mode")) verify.compress]
+    -- A copied store starts without its local replica. A stop after first mint
+    -- must leave the new identity in place before the create's first append.
+    let dir := root / "copied"
+    let d := Dirs.ofStatePath dir.toString
+    let args := ["--dir", dir.toString, "--json"]
+    let _ ← requireData (["init", "--stealth"] ++ args)
+    let _ ← newIssue "existing task" (args ++ ["--actor", "crash-fixture"])
+    let original ← IO.FS.readFile (d.absOf d.relReplica)
+    IO.FS.removeFile (d.absOf d.relReplica)
+    let create := ["create", "after interrupted mint"] ++ args ++ ["--actor", "crash-fixture"]
+    let stopped ← interrupted "replace" d.relReplica create
+    let minted ← IO.FS.readFile (d.absOf d.relReplica)
+    let mintedId := minted.trimAscii.toString
+    let segment := d.absOf (d.relSegment mintedId)
+    let before ← segment.pathExists
+    let created ← requireData create
+    let after ← IO.FS.readFile (d.absOf d.relReplica)
+    let listed ← requireData (["list", "--all"] ++ args)
+    return rows ++ [
+      check "first-write interruption mints one new replica before appending a create"
+        (stopped.exitCode == crashExit && minted != original && !before) (clipped stopped),
+      check "retry reuses the mint, appends once, and preserves the copied task"
+        (minted == after && (completeLines (← IO.FS.readBinFile segment)).length == 1 &&
+          (jArr listed "items").length == 2 &&
+          ((jGet created "provenance").bind (jStr · "replica")) == some mintedId) listed.compress]
+  finally
+    IO.FS.removeDirAll root
+
+private def requireStore (work : TlM α) : IO α := do
+  match ← work.run with
+  | .ok result => return result
+  | .error err => throw (IO.userError err.message)
+
+private def fixtureSegment (replica : String) (title : String) : SegmentData × String :=
+  let r := (Tl.Clock.Replica.mk replica).toNat?.getD 0
+  let stamp : Tl.Crdt.Stamp := ⟨100 * 2 ^ 16, r, 37⟩
+  let id := Tl.Format.mintIssueId stamp
+  let record : Tl.Format.ParsedOp :=
+    { v := 1, stamp, op := .create id { title := some title }, actor := some "refresh-fixture" }
+  (⟨replica, (Tl.Format.renderLine record ++ "\n").toUTF8⟩, Tl.Format.displayId id)
+
+def refreshCrashTests : IO (List Outcome) := do
+  let mut rows := []
+  for stage in ["first replacement", "explicit repair", "last replacement", "own append",
+      "ref marker", "cache"] do
+    let root ← IO.FS.createTempDir
+    try
+      let git ← IO.Process.output { cmd := "git", args := #["-C", root.toString, "init", "-q"] }
+      unless git.exitCode == 0 do throw (IO.userError git.stderr)
+      let dir := root / ".tl"
+      let dirs := Dirs.ofStatePath dir.toString
+      let args := ["--dir", dir.toString, "--json"]
+      let init ← requireData (["init"] ++ args)
+      let own ← requiredString init "replica"
+      let oldTip ← requireStore (Tl.Sync.writeRef dirs [] [] none)
+      let _ ← requireData (["list", "--all"] ++ args)
+      let ownOnly := stage == "own append"
+      let first := fixtureSegment (if ownOnly then own else (Tl.Clock.Replica.ofNat 1).id) "first"
+      let second := fixtureSegment (Tl.Clock.Replica.ofNat 2).id "second"
+      let entries := if ownOnly then [first] else [first, second]
+      let newTip ← requireStore (Tl.Sync.writeRef dirs (entries.map (·.1)) [] (some oldTip))
+      let (kind, path) := match stage with
+        | "first replacement" | "explicit repair" => ("replace", dirs.relSegment first.1.replicaId)
+        | "last replacement" => ("replace", dirs.relSegment second.1.replicaId)
+        | "own append" => ("append", dirs.relSegment own)
+        | "ref marker" => ("replace", dirs.relRefMark)
+        | _ => ("replace", dirs.relCache)
+      let stopped ← interrupted kind path (["list", "--all"] ++ args)
+      let atStop ← entries.mapM fun (seg, _) => requireStore (readSegment dirs seg.replicaId)
+      let markAtStop ← requireStore (loadRefMark dirs)
+      let incomplete := stage == "first replacement" || stage == "explicit repair"
+      let shouldMark := stage == "ref marker" || stage == "cache"
+      let diagnosed ← requireData (["doctor"] ++ args)
+      let diagnostic := (jArr diagnosed "checks").find? (fun row => jStr row "name" == some "refMark")
+      let expectedStatus := if incomplete then "warn" else "ok"
+      if stage == "explicit repair" then
+        let _ ← requireData (["sync"] ++ args)
+      let retried ← cli (["list", "--all"] ++ args)
+      let final ← entries.mapM fun (seg, _) => requireStore (readSegment dirs seg.replicaId)
+      let finalMark ← requireStore (loadRefMark dirs)
+      let finalDiag ← requireData (["doctor"] ++ args)
+      let finalGraph := (jArr finalDiag "checks").find? (fun row => jStr row "name" == some "refMark")
+      rows := rows ++ [
+        check s!"refresh {stage}: interruption leaves the expected segments and marker"
+          (stopped.exitCode == crashExit && stopped.stdout.isEmpty &&
+            atStop == (if incomplete then [first.1.bytes, ByteArray.empty] else entries.map (·.1.bytes)) &&
+            markAtStop == some (if shouldMark then newTip else oldTip)) (clipped stopped),
+        check s!"refresh {stage}: doctor checks actual coverage of the current ref"
+          (diagnostic.bind (jStr · "status") == some expectedStatus &&
+            (!incomplete || (diagnostic.bind (jStr · "message")).any (·.contains "tl sync")))
+          diagnosed.compress,
+        check s!"refresh {stage}: retry recovers exactly the published tasks and marker"
+          (final == entries.map (·.1.bytes) && finalMark == some newTip &&
+            finalGraph.bind (jStr · "status") == some "ok" &&
+            (successfulData retried).any (fun data =>
+              let ids := (jArr data "items").filterMap (jStr · "id")
+              ids.length == entries.length && entries.all (fun (_, id) => ids.contains id))) (clipped retried)]
+    finally
+      IO.FS.removeDirAll root
+  return rows
+
 end Tl.Tests

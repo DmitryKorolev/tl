@@ -122,6 +122,12 @@ refspec — `tl sync` fetches the ref explicitly.
 Repo discovery — how a command run in a subdirectory *finds* `.tl/` — is
 ADR-0012.
 
+A retry completes a missing clock or replica left by an interrupted initialization.
+After the stealth marker has been written, a plain retry preserves stealth.
+After minting has completed, both re-init and first-write retry reuse the same
+replica identity. The subprocess tests stop after each initialization file
+replacement and after first-write minting, before the first operation append.
+
 ### 5. Sync (the transport)
 
 `tl sync` = `git fetch refs/tl/log` → union-merge → `git push refs/tl/log`.

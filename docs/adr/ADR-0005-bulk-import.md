@@ -218,6 +218,15 @@ a carried limitation recorded in [docs/overview.md](../overview.md).
 disclosure (ADR-0002). A `status`/`closeResolution` value the format does not
 define is a malformed line — fail-closed and disclosed, never silently dropped.
 
+### Interrupted import
+
+An interruption after implicit initialization and before committing a seed
+leaves the existing replica and clock available for an ordinary retry. Once
+the seed replacement or append is complete, an ordinary retry reports
+`force-required`. A retry of the same input with `--force` keeps the complete
+deterministic seed and appends only missing lines. Subprocess tests compare the
+persisted seed bytes and materialized issue rows with an uninterrupted import.
+
 ## Consequences
 
 - **Source-agnostic.** The importer parses one tl-defined format; adapting any
