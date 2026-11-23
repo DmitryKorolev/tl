@@ -258,6 +258,13 @@ private def runnerCommandTests : IO (List Outcome) := do
     else
       rows := rows ++ [check s!"public runner {args}: no fixtures or completion on invalid request"
         (!result.stdout.contains "START " && !result.stdout.contains "completed (completion protocol")]
+  let unsolicited ← IO.Process.output {
+    cmd := ".lake/build/bin/tltest"
+    args := #["--crash-probe", "replace", ".tl/local/clock", "version"]
+    env := #[("TL_TEST_CRASH_PROBE", none)] }
+  rows := rows ++ [check "public runner refuses an unarmed crash probe"
+    (unsolicited.exitCode != 0 && unsolicited.stdout.isEmpty &&
+      unsolicited.stderr.contains "unexpected argument '--crash-probe'") unsolicited.stderr]
   return rows
 
 def runnerTests : IO (List Outcome) := do

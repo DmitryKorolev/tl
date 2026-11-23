@@ -102,7 +102,8 @@ unsafe def testGroups : List TestGroup := [
 
 unsafe def main (args : List String) : IO UInt32 := do
   if let "--crash-probe" :: kind :: path :: command := args then
-    return ← runCrashProbe kind path command
+    if (← IO.getEnv crashProbeEnv) == some "1" then
+      return ← runCrashProbe kind path command
   -- The progress sink wiring is independently checked by cliSyncPostureTests.
   Tl.Cli.syncProgressSink.set (fun _ => pure ())
   let status ← runTestRequest testGroups args

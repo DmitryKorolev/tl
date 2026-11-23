@@ -14,6 +14,8 @@ open Tl.Store
 
 private def crashExit : UInt32 := 86
 
+def crashProbeEnv : String := "TL_TEST_CRASH_PROBE"
+
 @[extern "tl_test_arm_crash"]
 private opaque armCrash (kind : UInt8) (path : @&String) : IO Bool
 
@@ -34,7 +36,10 @@ private def cli (args : List String) : IO IO.Process.Output := do
   IO.Process.output { cmd := ← binary, args := args.toArray }
 
 private def interrupted (kind path : String) (args : List String) : IO IO.Process.Output := do
-  IO.Process.output { cmd := ← binary true, args := (["--crash-probe", kind, path] ++ args).toArray }
+  IO.Process.output {
+    cmd := ← binary true
+    args := (["--crash-probe", kind, path] ++ args).toArray
+    env := #[(crashProbeEnv, some "1")] }
 
 private def jsonOut (out : IO.Process.Output) : Option Json :=
   (Json.parse out.stdout).toOption
