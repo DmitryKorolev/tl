@@ -12,6 +12,7 @@ import Tests.CodecTests
 import Tests.SysTests
 import Tests.StoreTests
 import Tests.CliTests
+import Tests.CrashTests
 import Tests.CrossTests
 import Tests.SanitizeTests
 import Tests.GrammarTests
@@ -56,6 +57,7 @@ unsafe def testGroups : List TestGroup := [
   { id := "codec", label := "Record↔Op codec: canonical lines, escapes, fail-closed", run := fun _ => pure (codecTests) },
   { id := "sys", label := "Native shim (ADR-0019): no-follow, sync, locks, entropy", run := fun _ => sysTests },
   { id := "store", label := "Store: discovery, transact, adversity, locking", run := fun _ => storeTests },
+  { id := "dependency-crash", label := "Dependency decisions and interrupted writes", run := fun _ => dependencyCrashTests },
   { id := "cycle-evidence", label := "Cycle evidence across graph reports and writes", run := fun _ => cliCycleEvidenceTests },
   { id := "cli", label := "CLI contract: verbs, guards, envelope, exit codes", run := fun _ => cliTests },
   { id := "cross", label := "Cross-checks: encoding order, compiled kernel vs spec", run := fun _ => pure (crossTests) },
@@ -94,6 +96,8 @@ unsafe def testGroups : List TestGroup := [
 ]
 
 unsafe def main (args : List String) : IO UInt32 := do
+  if let "--crash-probe" :: kind :: path :: command := args then
+    return ← runCrashProbe kind path command
   -- The progress sink wiring is independently checked by cliSyncPostureTests.
   Tl.Cli.syncProgressSink.set (fun _ => pure ())
   let status ← runTestRequest testGroups args

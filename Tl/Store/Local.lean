@@ -109,7 +109,7 @@ private def writeLocalFile (d : Dirs) (rel : String) (content : String)
     let _ ← (IO.FS.removeFile (d.absOf tmpRel)).toBaseIO
     throw e
   match ← (IO.FS.rename (d.absOf tmpRel) (d.absOf rel)).toBaseIO with
-  | .ok _ => return ()
+  | .ok _ => Sys.afterStorageWrite .replace rel
   | .error e =>
     -- a failed replace must not strand the uniquely-named temp (CSPRNG suffixes
     -- mean a persistent failure would otherwise pile up a new file per attempt)

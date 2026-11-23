@@ -92,13 +92,13 @@ def mintStamps (replicaVal : Nat) (clock0 : Hlc) (now : Nat) (n : Nat) :
 /-- The locked critical section (ADR-0015 §1). `build` receives the state and
     `nStamps` fresh stamps and returns the records to append — at most one
     per stamp (fewer is fine: an idempotent re-close appends none); a guard
-    refusal aborts before anything is written. Returns the context and the
-    appended records. -/
-def transact (d : Dirs) (actor : Option String) (nStamps : Nat)
-    (build : TxContext → List Stamp → Except Tl.Error (List WireOp))
+    refusal aborts before appending mutation records. On success, returns the
+    context, appended records, and decision made against that same state. -/
+def transactDeciding {α : Type} (d : Dirs) (actor : Option String) (nStamps : Nat)
+    (build : TxContext → List Stamp → Except Tl.Error (List WireOp × α))
     (timeoutMs : Nat := defaultLockTimeoutMs)
     (syncMechanism : Sys.SyncMechanism := Sys.sync) :
-    TlM (TxContext × List ParsedOp) := do
+    TlM (TxContext × List ParsedOp × α) := do
   withStoreLock d .mutation (timeoutMs := timeoutMs) fun held => do
     let replica ← loadOrMintReplica d held
     let (segs, segNotes) ← readSegments d
@@ -148,7 +148,7 @@ def transact (d : Dirs) (actor : Option String) (nStamps : Nat)
       | throw (.mk' .internal
           "replica id failed to decode after validation — this is a bug in tl; please report it")
     let (stamps, clockN) ← mintStamps replicaVal clock0 now nStamps
-    let wireOps ← match build ctx stamps with
+    let (wireOps, decision) ← match build ctx stamps with
       | .ok ws => pure ws
       | .error e => throw e
     if wireOps.length > stamps.length then
@@ -161,6 +161,16 @@ def transact (d : Dirs) (actor : Option String) (nStamps : Nat)
       let ownBytes := ((segs.find? (·.replicaId == replica.id)).map (·.bytes)).getD ByteArray.empty
       appendOwn d held replica.id (parsed.map renderLine) ownBytes syncMechanism
       persistClock d held clockN syncMechanism
-    return (ctx, parsed)
+    return (ctx, parsed, decision)
+
+/-- For callers that only need the appended records. Both forms share the lock,
+    stamp budget, and durability sequence. -/
+def transact (d : Dirs) (actor : Option String) (nStamps : Nat)
+    (build : TxContext → List Stamp → Except Tl.Error (List WireOp))
+    (timeoutMs : Nat := defaultLockTimeoutMs)
+    (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM (TxContext × List ParsedOp) := do
+  let (ctx, parsed, ()) ← transactDeciding d actor nStamps
+    (fun ctx stamps => (build ctx stamps).map (·, ())) timeoutMs syncMechanism
+  return (ctx, parsed)
 
 end Tl.Store

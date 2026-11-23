@@ -2154,55 +2154,67 @@ private def addedEdgeCycleNote (s : State) (edge : Edge) : Option String := do
     else (containing evidence.readiness.get).map (fun members => (CycleKind.readiness, members))
   return s!"edge between {displayId source} and {displayId target} closes a {reportedKind.wire} cycle — undo this edge with `{repair}`. Members: {String.intercalate ", " (members.map displayId)}"
 
+private inductive BlocksAction
+  | added | removed | noop
+  deriving DecidableEq
+
+private def BlocksAction.wire : BlocksAction → String
+  | .added => "added"
+  | .removed => "removed"
+  | .noop => "noop"
+
+/-- The endpoints and action chosen against the locked state. -/
+private structure BlocksDecision where
+  blocker : IssueId
+  dependent : IssueId
+  action : BlocksAction
+
+private def BlocksDecision.edge (decision : BlocksDecision) : Edge :=
+  (decision.blocker, decision.dependent, .Blocks)
+
+private def BlocksDecision.json (decision : BlocksDecision) : Json :=
+  Json.mkObj [("type", Json.str "blocks"), ("from", Json.str (displayId decision.blocker)),
+    ("to", Json.str (displayId decision.dependent)), ("status", Json.str decision.action.wire)]
+
 def cmdDepAdd (dirOverride : Option String) (aTok bTok : String) (actor : String) : TlM CmdOut := do
   let (d, _, freshNotes) ← Tl.Sync.preWriteRefresh dirOverride
-  let (ctx, parsed) ← transact d (some actor) 1 (fun ctx _ => do
+  let (ctx, parsed, decision) ← transactDeciding (α := BlocksDecision) d (some actor) 1 (fun ctx _ => do
     let s := ctx.loaded.state
-    let a ← resolveToken s aTok
-    let b ← resolveToken s bTok
-    let edge : Edge := (b, a, .Blocks)
-    return if decide (s.edges.Present edge) then [] else [.depAdd edge])
-  let s := ctx.loaded.state
-  let a ← MonadExcept.ofExcept (resolveToken s aTok)
-  let b ← MonadExcept.ofExcept (resolveToken s bTok)
-  let status := if parsed.isEmpty then "noop" else "added"
+    let dependent ← resolveToken s aTok
+    let blocker ← resolveToken s bTok
+    let decision : BlocksDecision := { blocker, dependent, action := .noop }
+    if decide (s.edges.Present decision.edge) then return ([], decision)
+    return ([.depAdd decision.edge], { decision with action := .added }))
+  let a := displayId decision.dependent
+  let b := displayId decision.blocker
   let human :=
-    if parsed.isEmpty then s!"{displayId a} is already blocked by {displayId b} — nothing to do"
-    else s!"{displayId a} is now blocked by {displayId b}"
-  let cycleNote := parsed.head?.bind fun p => match p.op with
-    | .depAdd edge => addedEdgeCycleNote (Tl.Kernel.apply s p.kernelOp) edge
-    | _ => none
-  return { data := Json.mkObj
-            [("type", Json.str "blocks"), ("from", Json.str (displayId b)),
-             ("to", Json.str (displayId a)), ("status", Json.str status)]
-           human
+    if decision.action == .added then s!"{a} is now blocked by {b}"
+    else s!"{a} is already blocked by {b} — nothing to do"
+  let cycleNote :=
+    if decision.action == .added then
+      let post := parsed.foldl (fun s p => Tl.Kernel.apply s p.kernelOp) ctx.loaded.state
+      addedEdgeCycleNote post decision.edge
+    else none
+  return { data := decision.json, human
            notes := freshNotes ++ writeNotes ctx ++ cycleNote.toList
              ++ (← Tl.Sync.autoSyncLocal d ctx.replica) }
 
 def cmdDepRemove (dirOverride : Option String) (aTok bTok : String) (actor : String) : TlM CmdOut := do
   let (d, _, freshNotes) ← Tl.Sync.preWriteRefresh dirOverride
-  let (ctx, parsed) ← transact d (some actor) 1 (fun ctx _ => do
+  let (ctx, _, decision) ← transactDeciding (α := BlocksDecision) d (some actor) 1 (fun ctx _ => do
     let s := ctx.loaded.state
-    let a ← resolveToken s aTok
-    let b ← resolveToken s bTok
-    let e : Edge := (b, a, EdgeKind.Blocks)
-    -- presence, not raw add-tags: a tombstoned tag still enumerates, but a
-    -- non-present edge means there is nothing to retract (ADR-0020 "noop")
-    if !decide (s.edges.Present e) then
-      .ok []
-    else
-      .ok [.depRemove e (s.edges.tagsOf e)])
-  -- recover endpoints for the ack (re-resolve on the pre state)
-  let s := ctx.loaded.state
-  let a ← MonadExcept.ofExcept (resolveToken s aTok)
-  let b ← MonadExcept.ofExcept (resolveToken s bTok)
-  let status := if parsed.isEmpty then "noop" else "removed"
-  return { data := Json.mkObj
-            [("type", Json.str "blocks"), ("from", Json.str (displayId b)),
-             ("to", Json.str (displayId a)), ("status", Json.str status)]
-           human :=
-             if parsed.isEmpty then s!"{displayId a} was not blocked by {displayId b} — nothing to do"
-             else s!"{displayId a} is no longer blocked by {displayId b}"
+    let dependent ← resolveToken s aTok
+    let blocker ← resolveToken s bTok
+    let decision : BlocksDecision := { blocker, dependent, action := .noop }
+    let edge := decision.edge
+    if !decide (s.edges.Present edge) then return ([], decision)
+    return ([.depRemove edge (s.edges.tagsOf edge)], { decision with action := .removed }))
+  let a := displayId decision.dependent
+  let b := displayId decision.blocker
+  let human :=
+    if decision.action == .removed then s!"{a} is no longer blocked by {b}"
+    else s!"{a} was not blocked by {b} — nothing to do"
+  return { data := decision.json, human
            notes := freshNotes ++ writeNotes ctx ++ (← Tl.Sync.autoSyncLocal d ctx.replica) }
 
 /-- `dep critical` — rank open issues by transitive dependent-count (the proved

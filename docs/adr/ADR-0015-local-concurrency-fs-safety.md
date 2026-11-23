@@ -199,6 +199,13 @@ across exactly the boundaries these placements attempt to shortcut. Where the
 repository itself must live on such a path, put the state directory elsewhere
 with `--dir` / `TL_DIR` (ADR-0012).
 
+An interrupted dependency add or remove can leave its complete operation on
+disk while the clock file still shows its previous value. Retrying checks the
+folded edge under the mutation lock and reports `noop` for an already-applied
+change. The next append floors the clock by the segment's latest stamp. The
+subprocess tests exit after the segment barrier and after clock replacement to
+verify both durable prefixes.
+
 ## Consequences
 
 - No lost or torn writes, no clock regression, and lock-free fast reads — the

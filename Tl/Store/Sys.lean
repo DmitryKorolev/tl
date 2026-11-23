@@ -213,4 +213,19 @@ def withFd (base rel : String) (flags : UInt32) (f : UInt32 → IO α) : IO α :
   let fd ← openNoFollow base rel flags
   try f fd finally close fd
 
+/-- Persistence operations observed by the subprocess interruption tests. -/
+inductive StorageWrite where
+  | append | replace
+
+def StorageWrite.code : StorageWrite → UInt8
+  | .append => 1
+  | .replace => 2
+
+@[extern "tl_sys_after_storage_write"]
+private opaque afterStorageWriteRaw (kind : UInt8) (relativePath : @&String) : IO Unit
+
+/-- Mark a successful append or replacement. The production shim is a no-op. -/
+def afterStorageWrite (kind : StorageWrite) (relativePath : String) : IO Unit :=
+  afterStorageWriteRaw kind.code relativePath
+
 end Tl.Store.Sys

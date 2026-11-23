@@ -968,3 +968,38 @@ LEAN_EXPORT lean_obj_res tl_release_write_atomic(b_lean_obj_arg base, b_lean_obj
 }
 
 #endif /* POSIX */
+
+/*
+ * The test worker can arm one process-local stop after a completed storage
+ * write. The shipped shim contains no arming symbol and reads no environment.
+ * _Exit deliberately bypasses Lean cleanup, just like a process interruption.
+ */
+#ifdef TL_TEST_HOOKS
+static char tl_test_crash_path[1024];
+static uint8_t tl_test_crash_kind;
+
+LEAN_EXPORT lean_obj_res tl_test_arm_crash(uint8_t kind, b_lean_obj_arg path, lean_obj_arg w) {
+    (void)w;
+    const char *rel = lean_string_cstr(path);
+    size_t length = strlen(rel);
+    if (length == 0 || length >= sizeof tl_test_crash_path) {
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+    memcpy(tl_test_crash_path, rel, length + 1);
+    tl_test_crash_kind = kind;
+    return lean_io_result_mk_ok(lean_box(1));
+}
+#endif
+
+LEAN_EXPORT lean_obj_res tl_sys_after_storage_write(uint8_t kind, b_lean_obj_arg path, lean_obj_arg w) {
+    (void)w;
+#ifdef TL_TEST_HOOKS
+    if (kind == tl_test_crash_kind && tl_test_crash_path[0] != '\0' &&
+        strcmp(tl_test_crash_path, lean_string_cstr(path)) == 0) {
+        _Exit(86);
+    }
+#else
+    (void)kind; (void)path;
+#endif
+    return lean_io_result_mk_ok(lean_box(0));
+}

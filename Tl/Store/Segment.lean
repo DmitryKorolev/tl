@@ -96,6 +96,7 @@ def appendSegmentRawLocked (d : Dirs) (_held : MutationLock d) (replicaId : Stri
       Sys.syncBestEffortWith syncMechanism fd
     finally
       Sys.close fd
+    Sys.afterStorageWrite .append rel
 
 /-- Rendered local operations use the same raw append path as recovered
     complete lines. Recovery must preserve even unknown/non-UTF-8 bytes. -/
