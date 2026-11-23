@@ -3917,7 +3917,7 @@ def rowAccessorAgreementTests : List Outcome :=
           && pa.createdBy == pb.createdBy && pa.createdReplica == pb.createdReplica)))
 
 /-- `readyRanked` and `View.ofLoaded` over a folded state, in-process: the two
-    production definitions the read-facet theorems (`Tl/Cli/Commands.lean`) are
+    production definitions the read-facet theorems (`Tl/Cli/Commands/Lists.lean`) are
     stated about, exercised on the *compiled* code the way the kernel property
     tests exercise the compiled kernel — the theorems are the evidence for the
     algebra, this is the regression net that compilation preserved it and that

@@ -581,7 +581,7 @@ the same semantics and the same shape rule: `count` is the post-filter total,
 `items` the `--limit` head of it in ranked order (filtering preserves the rank),
 and `staleness` is unaffected — it describes the *view*, not the result set. The
 predicates and the human `[filtered by …]` echo are literally shared code
-(`Tl.Cli.Commands.labelFacet` / `assigneeFacet` / `filterSuffix`), so the two
+(`labelFacet` / `assigneeFacet` / `filterSuffix` in `Tl/Cli/Commands/Lists.lean`), so the two
 surfaces cannot drift. Neither `ready` facet can widen the result: `ready` is the
 proved workable set (open, unblocked, non-epic, not deferred), so the
 closed-gate bypass that `--status`/`--stale`/`--deferred` carry on `list` has no

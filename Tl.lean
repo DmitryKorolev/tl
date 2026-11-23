@@ -86,5 +86,14 @@ import Tl.Cli.Resolve
 import Tl.Cli.Grammar
 import Tl.Cli.Licenses
 import Tl.Import.Bulk
+import Tl.Cli.Commands.Shared
+import Tl.Cli.Commands.Sync
+import Tl.Cli.Commands.Lists
+import Tl.Cli.Commands.Inspect
+import Tl.Cli.Commands.Graph
+import Tl.Cli.Commands.Lifecycle
+import Tl.Cli.Commands.Annotations
+import Tl.Cli.Commands.Diagnostics
+import Tl.Cli.Commands.Setup
 import Tl.Cli.Commands
 import Tl.Cli.Main

@@ -1104,9 +1104,22 @@ existing singleton-seeded frontier engine. `mem_whyWork_iff` and
 `mem_whyWorkH_iff` prove exact reachability, and `whyWork_nodup` proves output
 uniqueness. The existing frontier expansion proofs apply unchanged. This is
 an explanation query, with no write or readiness/rollup changes.
-`Tl/Cli/Commands.lean` materializes its reached adjacency for typed JSON edges
+`Tl/Cli/Commands/Inspect.lean` materializes its reached adjacency for typed JSON edges
 and `Tl/Cli/Render.lean` renders one row per target per parent with cached node text and a
 shared output array. `Tests/CliTests.lean` covers field projection, human
 wording, cyclic/shared rendering and the public command.
 
 `Tl/Store/Quarantine.lean` defines the v3 marker, exact-byte lookup and repair eligibility. `Tl/Sync/Merge.lean` proves that shared decisions accumulate through the production line union.
+
+### CLI command ownership
+
+`Tl/Cli/Commands.lean` imports the command families and owns version and
+license output. The release version probe reads the product version there.
+The modules under `Tl/Cli/Commands/` own the command rules and results.
+`Graph` owns cycle evidence, display rows, and dependency decisions.
+`Diagnostics` consumes the graph's count. `Lists` owns ready and list facets
+and their proofs. `Inspect` owns show, why, unblocks, and the log feed.
+`Lifecycle` owns issue status transitions and deferral. `Annotations` owns
+labels, notes, and metadata. `Setup` owns init and import. `Sync` owns sharing
+and quarantine. `Shared` owns command outputs and the common read and write
+snapshot helpers.

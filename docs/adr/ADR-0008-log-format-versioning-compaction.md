@@ -597,7 +597,7 @@ The pinned destructive design (implementation deferred):
   reserved entry grows by one materialized state per compact; the
   supersession or accepted-growth story needs its own decision; (c)
   *contest-scan visibility of a buried lost race* — the `show` claim-block
-  contest scan (`claimVerdict`, Tl/Cli/Commands.lean) tells a not-won own
+  contest scan (`claimVerdict`, Tl/Cli/Commands/Inspect.lean) tells a not-won own
   claim's `superseded` from `ended` by scanning the materialized op log for a
   foreign status/assignee write above the surfaced own claim — any foreign
   `create`, `claim`/steal, `close`, or `reopen` — and sees that race-masking op
