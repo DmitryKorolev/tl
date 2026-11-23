@@ -226,7 +226,7 @@ private def streamingSupervisorTests : IO (List Outcome) := do
 private def runnerCommandTests : IO (List Outcome) := do
   let expected := ["hermetic", "imports", "verify", "verify-loaded", "hlc", "hlc-roundtrip",
     "hlc-monotone", "crockford", "crockford-roundtrip", "record", "errors", "sha256", "time",
-    "codec", "sys", "store", "dependency-crash", "init-crash", "import-crash", "refresh-crash", "cli-model",
+    "codec", "sys", "store", "parent-contention", "dependency-crash", "init-crash", "import-crash", "refresh-crash", "cli-model",
     "cycle-evidence", "cli", "cross", "cross-evidence", "sanitize", "grammar",
     "doc-grammar", "release-identity", "release-plan", "release-tool", "shell-inventory",
     "verifier-process", "verifier-mutations", "verifier-command", "installer-command",
@@ -265,6 +265,13 @@ private def runnerCommandTests : IO (List Outcome) := do
   rows := rows ++ [check "public runner refuses an unarmed crash probe"
     (unsolicited.exitCode != 0 && unsolicited.stdout.isEmpty &&
       unsolicited.stderr.contains "unexpected argument '--crash-probe'") unsolicited.stderr]
+  let unarmedLock ← IO.Process.output {
+    cmd := ".lake/build/bin/tltest"
+    args := #["--lock-probe", "version"]
+    env := #[("TL_TEST_LOCK_PROBE", none)] }
+  rows := rows ++ [check "public runner refuses an unarmed lock probe"
+    (unarmedLock.exitCode != 0 && unarmedLock.stdout.isEmpty &&
+      unarmedLock.stderr.contains "unexpected argument '--lock-probe'") unarmedLock.stderr]
   return rows
 
 def runnerTests : IO (List Outcome) := do

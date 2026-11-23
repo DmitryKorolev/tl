@@ -45,6 +45,9 @@ static lean_obj_res tl_sys_unsupported(const char *op) {
 }
 
 #ifdef TL_TEST_HOOKS
+LEAN_EXPORT lean_obj_res tl_test_arm_lock_notice(lean_obj_arg w) {
+    (void)w; return tl_sys_unsupported("lock_notice");
+}
 LEAN_EXPORT lean_obj_res tl_test_unowned_truncate(b_lean_obj_arg base, b_lean_obj_arg rel, lean_obj_arg w) {
     (void)base; (void)rel; (void)w; return tl_sys_unsupported("unowned_truncate");
 }
@@ -611,12 +614,31 @@ LEAN_EXPORT lean_obj_res tl_sys_sync_probe(uint8_t has_full, b_lean_obj_arg scri
     return lean_io_result_mk_ok(lean_box(strength));
 }
 
+#ifdef TL_TEST_HOOKS
+static int tl_test_notify_busy_lock;
+
+LEAN_EXPORT lean_obj_res tl_test_arm_lock_notice(lean_obj_arg w) {
+    (void)w;
+    tl_test_notify_busy_lock = 1;
+    return lean_io_result_mk_ok(lean_box(0));
+}
+#endif
+
 LEAN_EXPORT lean_obj_res tl_sys_try_lock(uint32_t fd, uint8_t exclusive, lean_obj_arg w) {
     (void)w;
     int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
     for (;;) {
         if (flock((int)fd, op) == 0) return lean_io_result_mk_ok(lean_box(1));
-        if (errno == EWOULDBLOCK || errno == EAGAIN) return lean_io_result_mk_ok(lean_box(0));
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+#ifdef TL_TEST_HOOKS
+            if (tl_test_notify_busy_lock) {
+                tl_test_notify_busy_lock = 0;
+                fputs("test worker reached a busy lock\n", stderr);
+                fflush(stderr);
+            }
+#endif
+            return lean_io_result_mk_ok(lean_box(0));
+        }
         if (errno != EINTR) return tl_sys_err("try_lock", errno);
     }
 }

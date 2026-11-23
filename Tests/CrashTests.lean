@@ -1,7 +1,7 @@
 /-
-Subprocess interruption tests. The test worker arms a native checkpoint and
-drives the same CLI entry point as the shipped binary. Retrying uses a fresh
-production process and inspects the durable bytes independently of the echo.
+Subprocess interruption and contention tests. The test worker observes native
+storage or lock boundaries while driving the shipped CLI entry point. Fresh
+processes and decoded log bytes check the outcome independently of the echo.
 -/
 import Tl.Cli.Main
 import Tests.Harness
@@ -259,6 +259,113 @@ private def requireStore (work : TlM α) : IO α := do
   match ← work.run with
   | .ok result => return result
   | .error err => throw (IO.userError err.message)
+
+def lockProbeEnv : String := "TL_TEST_LOCK_PROBE"
+
+@[extern "tl_test_arm_lock_notice"]
+private opaque armLockNotice : IO Unit
+
+def runLockProbe (args : List String) : IO UInt32 := do
+  armLockNotice
+  Tl.Cli.run args
+
+def parentContentionTests : IO (List Outcome) := do
+  let root ← IO.FS.createTempDir
+  try
+    let path := root / ".tl"
+    let dirs := Dirs.ofStatePath path.toString
+    let args := ["--dir", path.toString, "--json"]
+    let mutArgs := args ++ ["--actor", "reparent-fixture"]
+    let init ← requireData (["init", "--stealth"] ++ args)
+    let replica ← requiredString init "replica"
+    let child ← newIssue "child" mutArgs
+    let a ← newIssue "first candidate" mutArgs
+    let b ← newIssue "second candidate" mutArgs
+    let other ← newIssue "other child" (mutArgs ++ ["--parent", a])
+    let segment := dirs.absOf (dirs.relSegment replica)
+    let before ← IO.FS.readBinFile segment
+    let start parent := do
+      IO.Process.spawn {
+        cmd := ← binary true
+        args := (["--lock-probe", "parent", "set", child, parent] ++ mutArgs).toArray
+        env := #[(lockProbeEnv, some "1")]
+        stdout := .piped
+        stderr := .piped }
+    -- Both callers must reach an actual failed flock before either can write.
+    -- With a pre-lock budget both would already have read the parentless child.
+    let (writerA, writerB, noticeA, noticeB) ← requireStore <|
+      withStoreLock dirs .mutation fun _ => do
+        let writerA ← start a
+        let writerB ← start b
+        let noticeA ← writerA.stderr.getLine
+        let noticeB ← writerB.stderr.getLine
+        return (writerA, writerB, noticeA, noticeB)
+    let collect (writer : IO.Process.Child { stdout := .piped, stderr := .piped }) :
+        IO IO.Process.Output := do
+      let stdout ← writer.stdout.readToEnd
+      let stderr ← writer.stderr.readToEnd
+      return { exitCode := ← writer.wait, stdout, stderr }
+    let outA ← collect writerA
+    let outB ← collect writerB
+    let oneReplaced (out : IO.Process.Output) (target : String) (replaced : List String) :=
+      (successfulData out).any fun data =>
+        jStr data "id" == some child && jStr data "parent" == some target &&
+        ((jGet data "reparent").any fun reparent =>
+          jStr reparent "status" == some "set" &&
+          jArr reparent "replaced" == replaced.map Json.str)
+    let after ← IO.FS.readBinFile segment
+    let lines := (completeLines after).drop (completeLines before).length
+    let records := lines.mapM (decodeOwnedLine replica)
+    let order := match records with
+      | .ok [first, middle, last] =>
+        match first.op, middle.op, last.op with
+        | .depAdd (firstParent, firstChild, .Parent),
+          .depRemove (oldParent, oldChild, .Parent) observed,
+          .depAdd (lastParent, lastChild, .Parent) =>
+          let display := Tl.Format.displayId
+          let firstId := display firstParent
+          let lastId := display lastParent
+          if [firstId, lastId] == [a, b] || [firstId, lastId] == [b, a] then
+            if firstParent == oldParent && [firstChild, oldChild, lastChild].all (fun id =>
+                display id == child) && decide (first.stamp ∈ observed) &&
+                first.stamp.hlc < middle.stamp.hlc && middle.stamp.hlc < last.stamp.hlc then
+              some (firstId, lastId)
+            else none
+          else none
+        | _, _, _ => none
+      | _ => none
+    let loaded ← requireStore (readState dirs false)
+    let parentsOf id := match Tl.Cli.resolveToken loaded.state id with
+      | .ok resolved => (loaded.state.parentsOf resolved).map Tl.Format.displayId
+      | .error _ => []
+    let retry ← order.mapM fun (_, last) => do
+      let clockPath := dirs.absOf dirs.relClock
+      let clock ← IO.FS.readFile clockPath
+      let out ← cli (["parent", "set", child, last] ++ mutArgs)
+      let finalSegment ← IO.FS.readBinFile segment
+      let finalClock ← IO.FS.readFile clockPath
+      return (successfulData out).any (fun data =>
+        (jGet data "reparent").any fun reparent =>
+          jStr reparent "status" == some "noop" && (jArr reparent "replaced").isEmpty) &&
+        finalSegment == after && finalClock == clock
+    let notice := "test worker reached a busy lock\n"
+    return [
+      check "both parent writers reached the held mutation lock"
+        (noticeA == notice && noticeB == notice) s!"{noticeA}{noticeB}",
+      check "both parent writers succeed and acknowledge their own locked decisions"
+        (order.any fun (first, last) =>
+          if first == a then oneReplaced outA a [] && oneReplaced outB b [a]
+          else last == a && oneReplaced outB b [] && oneReplaced outA a [b])
+        s!"{clipped outA}; {clipped outB}",
+      check "serialized reparent appends add, observed remove, and add, with ascending stamps"
+        (after.extract 0 before.size == before && order.isSome) s!"{lines.length} new lines",
+      check "the second writer leaves exactly one parent and preserves the other child's parent"
+        (order.any fun (_, last) => parentsOf child == [last] && parentsOf other == [a])
+        s!"parents {parentsOf child} and {parentsOf other}",
+      check "retrying the second writer reports noop without appending or advancing the clock"
+        (retry == some true)]
+  finally
+    IO.FS.removeDirAll root
 
 private def fixtureSegment (replica : String) (title : String) : SegmentData × String :=
   let r := (Tl.Clock.Replica.mk replica).toNat?.getD 0

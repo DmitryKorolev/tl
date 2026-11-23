@@ -1,5 +1,6 @@
 /- Dependency and parent writes, graph queries, and cycle evidence. -/
 import Tl.Cli.Commands.Shared
+import Tl.Cli.Commands.Reparent
 import Tl.Kernel.Path
 
 namespace Tl.Cli
@@ -300,16 +301,8 @@ def cmdDepUnrelate (dirOverride : Option String) (aTok bTok : String) (actor : S
     `dep add`). -/
 def cmdParentSet (dirOverride : Option String) (childTok parentTok : String)
     (actor : String) : TlM CmdOut := do
-  let (d, replica, freshNotes) ← Tl.Sync.preWriteRefresh dirOverride
-  -- size the stamp budget from a pre-read: at most (present parents to drop) + 1
-  -- (the new edge). The build re-derives the exact ops under the lock; a rare
-  -- concurrent parent-add to the same child in the window just retries.
-  let now ← liftSys (fun e => .mk' .internal s!"clock read failed: {e}") nowMs
-  let pre ← readStateCached d false (some now) (replica.map (·.id))
-  let budget := match resolveToken pre.state childTok with
-    | .ok child => (pre.state.parentsOf child).length + 1
-    | .error _ => 1  -- resolution re-runs in the build and surfaces the real error
-  let (ctx, parsed) ← transact d (some actor) budget (fun ctx _ => do
+  let (d, _, freshNotes) ← Tl.Sync.preWriteRefresh dirOverride
+  let (ctx, parsed, plan) ← transactPlanned d (some actor) (fun ctx => do
     let s := ctx.loaded.state
     let child ← resolveToken s childTok
     let parent ← resolveToken s parentTok
@@ -317,32 +310,23 @@ def cmdParentSet (dirOverride : Option String) (childTok parentTok : String)
       .error (.mk' .usage
         s!"{displayId child} cannot be its own parent — name a different epic in <parent>")
     else
-      -- drop every present parent edge of the child except the target, then add
-      -- the target if absent (add-wins; the new edge is canonical by stamp)
-      let drop := s.presentEdges.filter (fun e =>
-        decide (e.2.2 = EdgeKind.Parent ∧ e.2.1 = child) && e.1 != parent)
-      let needAdd := !(s.parentsOf child).contains parent
-      .ok (drop.map (fun e => .depRemove e (s.edges.tagsOf e))
-           ++ (if needAdd then [.depAdd (parent, child, EdgeKind.Parent)] else [])))
+      let plan := ReparentPlan.ofState s child parent
+      .ok (plan.ops s, plan))
   let v := writeNow ctx parsed
-  let child ← MonadExcept.ofExcept (resolveToken v.state childTok)
-  let parent ← MonadExcept.ofExcept (resolveToken v.state parentTok)
-  let replaced := parsed.filterMap (fun p => match p.op with
-    | .depRemove (f, _, _) _ => some (displayId f) | _ => none)
-  let status := if parsed.isEmpty then "noop" else "set"
+  let { child, parent, drop, add } := plan
+  let replaced := drop.map (fun e => displayId e.1)
+  let noop := plan.isNoop
+  let status := if noop then "noop" else "set"
   -- the issue object's own `parent` field already reflects the new canonical
   -- parent; `reparent` carries the action metadata
   let data := (issueObj v child).setObjVal! "reparent" (Json.mkObj
     [("status", Json.str status),
      ("replaced", Json.arr (replaced.map Json.str).toArray)])
   let human :=
-    if parsed.isEmpty then s!"{displayId child} is already under {displayId parent} — nothing to do"
+    if noop then s!"{displayId child} is already under {displayId parent} — nothing to do"
     else s!"Moved {displayId child} under {displayId parent}"
       ++ (if replaced.isEmpty then "" else s!" (was under {String.intercalate ", " replaced})")
-  let added := parsed.findSome? fun p => match p.op with
-    | .depAdd edge => some edge
-    | _ => none
-  let cycleNote := added.bind (addedEdgeCycleNote v.state)
+  let cycleNote := add.bind (addedEdgeCycleNote v.state)
   return { data, human, notes := freshNotes ++ writeNotes ctx ++ cycleNote.toList
     ++ (← Tl.Sync.autoSyncLocal d ctx.replica) }
 

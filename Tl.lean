@@ -90,6 +90,7 @@ import Tl.Cli.Commands.Shared
 import Tl.Cli.Commands.Sync
 import Tl.Cli.Commands.Lists
 import Tl.Cli.Commands.Inspect
+import Tl.Cli.Commands.Reparent
 import Tl.Cli.Commands.Graph
 import Tl.Cli.Commands.Lifecycle
 import Tl.Cli.Commands.Annotations

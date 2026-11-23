@@ -58,6 +58,7 @@ unsafe def testGroups : List TestGroup := [
   { id := "codec", label := "Record↔Op codec: canonical lines, escapes, fail-closed", run := fun _ => pure (codecTests) },
   { id := "sys", label := "Native shim (ADR-0019): no-follow, sync, locks, entropy", run := fun _ => sysTests },
   { id := "store", label := "Store: discovery, transact, adversity, locking", run := fun _ => storeTests },
+  { id := "parent-contention", label := "Concurrent parent replacements under the mutation lock", run := fun _ => parentContentionTests },
   { id := "dependency-crash", label := "Dependency decisions and interrupted writes", run := fun _ => dependencyCrashTests },
   { id := "init-crash", label := "Replica and stealth recovery after an interrupted init", run := fun _ => initCrashTests },
   { id := "import-crash", label := "Bulk import recovery after interrupted persistence", run := fun _ => importCrashTests },
@@ -104,6 +105,9 @@ unsafe def main (args : List String) : IO UInt32 := do
   if let "--crash-probe" :: kind :: path :: command := args then
     if (← IO.getEnv crashProbeEnv) == some "1" then
       return ← runCrashProbe kind path command
+  if let "--lock-probe" :: command := args then
+    if (← IO.getEnv lockProbeEnv) == some "1" then
+      return ← runLockProbe command
   -- The progress sink wiring is independently checked by cliSyncPostureTests.
   Tl.Cli.syncProgressSink.set (fun _ => pure ())
   let status ← runTestRequest testGroups args
