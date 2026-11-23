@@ -56,6 +56,7 @@ unsafe def testGroups : List TestGroup := [
   { id := "codec", label := "Record↔Op codec: canonical lines, escapes, fail-closed", run := fun _ => pure (codecTests) },
   { id := "sys", label := "Native shim (ADR-0019): no-follow, sync, locks, entropy", run := fun _ => sysTests },
   { id := "store", label := "Store: discovery, transact, adversity, locking", run := fun _ => storeTests },
+  { id := "cycle-evidence", label := "Cycle evidence across graph reports and writes", run := fun _ => cliCycleEvidenceTests },
   { id := "cli", label := "CLI contract: verbs, guards, envelope, exit codes", run := fun _ => cliTests },
   { id := "cross", label := "Cross-checks: encoding order, compiled kernel vs spec", run := fun _ => pure (crossTests) },
   { id := "cross-evidence", label := "Cross-check evidence: the drift guard, and ADR-0004's list == the registry", run := fun _ => do return crossEvidenceGuardTests ++ (← crossEvidenceTests) },

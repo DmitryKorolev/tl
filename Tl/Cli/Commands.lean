@@ -1220,28 +1220,53 @@ def cmdUnblocks (dirOverride : Option String) (tok : String) (skipBad : Bool) : 
   let r : Style → String := fun st => styledUnblocks st v i freed
   return { data, human := r Style.plain, render := some r, notes }
 
+private inductive CycleKind
+  | blocks | parent | readiness
+
+private def CycleKind.wire : CycleKind → String
+  | .blocks => "blocks"
+  | .parent => "parent"
+  | .readiness => "readiness"
+
+private abbrev CycleMembers := List (List IssueId)
+
+/-- Raw witnesses for both reporting and edge warnings. Keep the probes lazy:
+    a write can find a structural witness without computing rollup or the other
+    graphs. Read commands already have a rollup and force all three probes. -/
+private structure CycleEvidence where
+  blocks : Thunk CycleMembers
+  parent : Thunk CycleMembers
+  readiness : Thunk CycleMembers
+
+private def CycleEvidence.ofGraph (present : List IssueId) (edges : List Edge)
+    (readiness : Thunk CycleMembers) : CycleEvidence :=
+  { blocks := Thunk.mk fun _ => State.cyclesFastWith present edges .Blocks
+    parent := Thunk.mk fun _ => State.cyclesFastWith present edges .Parent
+    readiness }
+
+private def View.cycleEvidence (v : View) : CycleEvidence :=
+  CycleEvidence.ofGraph v.present v.edges (Thunk.mk fun _ =>
+    State.precCyclesFastWith v.rollup v.present v.edges v.pedges v.state)
+
+/-- A readiness witness with the same sorted members as a structural witness
+    contributes no additional display row. Edge warnings use the raw evidence. -/
+private def CycleEvidence.rows (evidence : CycleEvidence) : List (CycleKind × List IssueId) :=
+  let blocks := evidence.blocks.get
+  let parents := evidence.parent.get
+  let structural := blocks ++ parents
+  let readiness := evidence.readiness.get.filter (fun members => !structural.contains members)
+  blocks.map (CycleKind.blocks, ·) ++ parents.map (CycleKind.parent, ·) ++
+    readiness.map (CycleKind.readiness, ·)
+
 def cmdDepCycles (dirOverride : Option String) (skipBad : Bool) : TlM CmdOut := do
   let v ← loadView dirOverride skipBad
   let notes ← cleanReadNotes v
   let s := v.state
-  let entry (kind : String) (issues : List IssueId) : Json :=
-    Json.mkObj [("kind", Json.str kind),
+  let evidence := v.cycleEvidence
+  let witnesses := evidence.rows
+  let rows := witnesses.map fun (kind, issues) =>
+    Json.mkObj [("kind", Json.str kind.wire),
                 ("issues", Json.arr (issues.map (Json.str ∘ displayId)).toArray)]
-  -- each diagnostic computed exactly once per invocation (the fast forms,
-  -- bridged to the spec by cyclesFast_eq/precCyclesFast_eq), and over the
-  -- view's pre-hoisted present/edges/pedges so the present scans aren't
-  -- redone per graph (cyclesFastWith/precCyclesFastWith)
-  let blocksCycles := State.cyclesFastWith v.present v.edges EdgeKind.Blocks
-  let parentCycles := State.cyclesFastWith v.present v.edges EdgeKind.Parent
-  let structural := blocksCycles ++ parentCycles
-  -- a ≺-cycle whose node set coincides with a structural witness is already
-  -- diagnosed by that row; only genuinely mixed deadlocks add a readiness row
-  let readiness := (State.precCyclesFastWith v.rollup v.present v.edges v.pedges s).filter
-    (fun w => !structural.contains w)
-  let witnesses := blocksCycles.map ("blocks", ·)
-    ++ parentCycles.map ("parent", ·)
-    ++ readiness.map ("readiness", ·)
-  let rows := witnesses.map fun (kind, issues) => entry kind issues
   -- the repair verb differs by kind: blocks edges are retracted with
   -- `dep remove`, parent edges with `parent remove`/`parent set`. A witness
   -- contributes the kinds of its *own* cycle relation, not of every present
@@ -1258,11 +1283,13 @@ def cmdDepCycles (dirOverride : Option String) (skipBad : Bool) : TlM CmdOut := 
   let human :=
     if rows.isEmpty then "no cycles"
     else
+      let readiness := witnesses.filterMap fun (kind, members) =>
+        match kind with | .readiness => some members | _ => none
       let readinessStep (succ : IssueId → List IssueId) : Bool :=
         readiness.any (fun w => w.any (fun i => (succ i).any (fun j => w.contains j)))
-      let occursBlocks := !blocksCycles.isEmpty
+      let occursBlocks := !evidence.blocks.get.isEmpty
         || readinessStep (fun i => State.liveSuccE v.rollup v.edges s i)
-      let occursParent := !parentCycles.isEmpty
+      let occursParent := !evidence.parent.get.isEmpty
         || readinessStep (fun i =>
             (State.kidsOfEdges v.pedges i).filter
               (fun c => !State.effClosedWith v.rollup s c))
@@ -1275,22 +1302,11 @@ def cmdDepCycles (dirOverride : Option String) (skipBad : Bool) : TlM CmdOut := 
         let members := issues.map fun i =>
           let title := sanitizeSingle ((v.issueData i).title.value.getD "(untitled)")
           s!"  {displayId i}  {title}"
-        String.intercalate "\n" (s!"{kind} cycle" :: members)
+        String.intercalate "\n" (s!"{kind.wire} cycle" :: members)
       String.intercalate "\n" (s!"{witnesses.length} cycle(s) — {hint}" :: details)
   return { data := listPayload "cycles" rows.length rows
            human
            notes }
-
-/-- The cycle count (structural per kind + the non-duplicate readiness
-    deadlocks), shared with `doctor`'s graph check. Reads the view's
-    pre-hoisted present/edges/pedges (one scan total, not three). -/
-private def cycleCount (v : View) : Nat :=
-  let s := v.state
-  let structural := State.cyclesFastWith v.present v.edges EdgeKind.Blocks
-    ++ State.cyclesFastWith v.present v.edges EdgeKind.Parent
-  structural.length
-    + ((State.precCyclesFastWith v.rollup v.present v.edges v.pedges s).filter
-        (fun w => !structural.contains w)).length
 
 def cmdStats (dirOverride : Option String) (skipBad : Bool) : TlM CmdOut := do
   let v ← loadView dirOverride skipBad
@@ -1301,7 +1317,7 @@ def cmdStats (dirOverride : Option String) (skipBad : Bool) : TlM CmdOut := do
   let ready := (State.readyFast v.rollup s v.now).length
   let blocked := (issues.filter v.blocked).length
   let deferred := (issues.filter v.deferred).length
-  let cycles := cycleCount v
+  let cycles := v.cycleEvidence.rows.length
   -- count effective status (rollup-aware): a rolled-up epic counts as done,
   -- exactly as `list`/the glyphs render it — never the raw stored field, which
   -- would report a finished epic as still "open" and disagree with `list`
@@ -2117,23 +2133,26 @@ private def addedEdgeCycleNote (s : State) (edge : Edge) : Option String := do
   let (source, target, kind) := edge
   unless decide (s.edges.Present edge) do none
   let (label, repair, prerequisite) ← match kind with
-    | .Blocks => some ("blocks", s!"tl dep remove {displayId target} {displayId source}", source)
-    | .Parent => some ("parent", s!"tl parent remove {displayId target} {displayId source}", target)
+    | .Blocks => some (CycleKind.blocks, s!"tl dep remove {displayId target} {displayId source}", source)
+    | .Parent => some (CycleKind.parent, s!"tl parent remove {displayId target} {displayId source}", target)
     | .Related => none
   let present := s.presentIssues
   let edges := s.presentEdges
-  let containing := fun witnesses : List (List IssueId) =>
+  let rollup := Thunk.mk (fun _ => s.effStatusAll)
+  let evidence := CycleEvidence.ofGraph present edges (Thunk.mk fun _ =>
+    State.precCyclesFastWith rollup.get present edges s.parentEdgesFast s)
+  let containing := fun witnesses : CycleMembers =>
     witnesses.find? (fun members => members.contains source && members.contains target)
-  let (label, members) ←
-    if let some members := containing (State.cyclesFastWith present edges kind) then
+  let structural := match label with
+    | .blocks => evidence.blocks
+    | .parent => evidence.parent
+    | .readiness => evidence.readiness
+  let (reportedKind, members) ←
+    if let some members := containing structural.get then
       some (label, members)
-    else
-      let rollup := s.effStatusAll
-      if State.effClosedWith rollup s prerequisite then none
-      else
-        let readiness := State.precCyclesFastWith rollup present edges s.parentEdgesFast s
-        (containing readiness).map (fun members => ("readiness", members))
-  return s!"edge between {displayId source} and {displayId target} closes a {label} cycle — undo this edge with `{repair}`. Members: {String.intercalate ", " (members.map displayId)}"
+    else if State.effClosedWith rollup.get s prerequisite then none
+    else (containing evidence.readiness.get).map (fun members => (CycleKind.readiness, members))
+  return s!"edge between {displayId source} and {displayId target} closes a {reportedKind.wire} cycle — undo this edge with `{repair}`. Members: {String.intercalate ", " (members.map displayId)}"
 
 def cmdDepAdd (dirOverride : Option String) (aTok bTok : String) (actor : String) : TlM CmdOut := do
   let (d, _, freshNotes) ← Tl.Sync.preWriteRefresh dirOverride
@@ -2786,8 +2805,8 @@ def cmdDoctor (dirOverride : Option String) (sync : Bool) : TlM CmdOut := do
       else logRows
   -- graph diagnostics (incl. duplicate-of hygiene, ADR-0008) — all over the
   -- view's pre-hoisted present/edges, so doctor scans the OR-Set views once,
-  -- not once per check plus three more inside cycleCount
-  let cyc := cycleCount v
+  -- once for all graph checks
+  let cyc := v.cycleEvidence.rows.length
   -- parents of a present `i` over the hoisted parent-edge view (`pedges` already
   -- filters child-present, and `i` is the child) — avoids re-deriving presentEdges
   -- per issue (the O(N·E) doctor scan)

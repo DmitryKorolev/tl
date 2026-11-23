@@ -397,6 +397,40 @@ private def expectCycleRows (dir kind : String) (members : List (String × Strin
     return check name (matchingCycle && lines.contains s!"{kind} cycle" &&
       members.all (fun (id, title) => lines.contains s!"  tl-{id}  {title}")) out.human
 
+def cliCycleEvidenceTests : IO (List Outcome) := do
+  let dir ← freshDir
+  let a := "tl-" ++ (← mkIssue dir "Alpha")
+  let b := "tl-" ++ (← mkIssue dir "Beta")
+  let args := ["--dir", dir, "--actor", "test"]
+  let _ ← run' (["parent", "set", a, b] ++ args)
+  let _ ← run' (["parent", "set", b, a] ++ args)
+  let added ← run' (["dep", "add", a, b] ++ args)
+  let sorted := [(a, "Alpha"), (b, "Beta")].mergeSort (fun (l, _) (r, _) => decide (l ≤ r))
+  let members := sorted.map (·.1)
+  let expectedNote :=
+    s!"edge between {b} and {a} closes a readiness cycle — undo this edge with `tl dep remove {a} {b}`. Members: {String.intercalate ", " members}"
+  let expectedHuman := String.intercalate "\n" <|
+    "1 cycle(s) — break each with `tl parent remove` (or move a member with `tl parent set`)" ::
+    "parent cycle" :: sorted.map (fun (id, title) => s!"  {id}  {title}")
+  let expectedRows := [Json.mkObj
+    [("kind", Json.str "parent"), ("issues", Json.arr (members.map Json.str).toArray)]]
+  let cycles ← run' ["dep", "cycles", "--dir", dir]
+  return [
+    (match added with
+      | .error e => check "new blocks edge in a parent SCC still warns" false e.message
+      | .ok out => checkEq "new blocks edge in a parent SCC still warns" out.notes [expectedNote]),
+    (match cycles with
+      | .error e => check "cycle report suppresses only the duplicate readiness row" false e.message
+      | .ok out => check "cycle report suppresses only the duplicate readiness row"
+        (jNat out.data "count" == some 1 && jArr out.data "cycles" == expectedRows &&
+          out.human == expectedHuman) (out.data.compress ++ "\n" ++ out.human)),
+    ← expectData "stats counts the parent witness once" ["stats", "--dir", dir]
+      (fun j => jNat j "cycles" == some 1),
+    ← expectData "doctor counts the parent witness once" ["doctor", "--dir", dir]
+      (fun j => (jArr j "checks").any (fun row =>
+        jStr row "name" == some "graph" && jStr row "status" == some "fail" &&
+        jNat row "cycles" == some 1))]
+
 private def cliCycleWriteTests : IO (List Outcome) := do
   let dir ← freshDir
   let a ← mkIssue dir "first"
