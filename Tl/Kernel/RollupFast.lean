@@ -158,24 +158,26 @@ mutual
     not just conservative. Entered only with `i ∉ path`. Terminates
     lexicographically: descending into a fresh present kid shrinks the
     unvisited-present set; walking the kid list shrinks the list. -/
-def rollupVisit (s : State) (pe : List (IssueId × IssueId))
+@[specialize] def rollupVisitWith {m : Type → Type} [Monad m] (miss : IssueId → m Unit)
+    (cell : List IssueId → List IssueId → m Unit) (s : State) (pe : List (IssueId × IssueId))
     (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
     (path : List IssueId) (memo : Std.HashMap IssueId Status) (i : IssueId) :
-    Std.HashMap IssueId Status × Status :=
+    m (Std.HashMap IssueId Status × Status) :=
   match memo[i]? with
-  | some v => (memo, v)
-  | none =>
+  | some v => pure (memo, v)
+  | none => do
+    miss i
     if (s.issueData i).statusOf = Status.Cancelled then
-      (memo.insert i Status.Cancelled, Status.Cancelled)
+      return (memo.insert i Status.Cancelled, Status.Cancelled)
     else
       let kids := (bucket[i]?.getD []).reverse
       if kids.isEmpty then
         let v := (s.issueData i).statusOf
-        (memo.insert i v, v)
+        return (memo.insert i v, v)
       else
-        let r := rollupKids s pe bucket hb (i :: path) memo kids
+        let r ← rollupKidsWith miss cell s pe bucket hb (i :: path) memo kids
         let v := if r.2 then Status.Done else Status.Open
-        (r.1.insert i v, v)
+        return (r.1.insert i v, v)
 termination_by
   ((s.presentIssues.filter (fun x => !path.contains x && x != i)).length, pe.length + 1)
 decreasing_by
@@ -191,10 +193,76 @@ decreasing_by
     the path is a cycle re-encounter (`Open`, exact — see `rollupVisit`); a
     non-present kid cannot arise from `kidsOfEdges` and reads its stored
     status without recursing (defensive arm, unreachable in `effStatusAll`). -/
-def rollupKids (s : State) (pe : List (IssueId × IssueId))
+@[specialize] def rollupKidsWith {m : Type → Type} [Monad m] (miss : IssueId → m Unit)
+    (cell : List IssueId → List IssueId → m Unit) (s : State) (pe : List (IssueId × IssueId))
+    (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
+    (path : List IssueId) (memo : Std.HashMap IssueId Status) (cs : List IssueId) :
+    m (Std.HashMap IssueId Status × Bool) :=
+  match cs with
+  | [] => pure (memo, true)
+  | c :: cs' => do
+    cell path (c :: cs')
+    let r ←
+      match memo[c]? with
+      | some v => pure (memo, v)
+      | none =>
+        if _hcon : path.contains c then pure (memo, Status.Open)
+        else if _hpres : s.hasIssue c then rollupVisitWith miss cell s pe bucket hb path memo c
+        else pure (memo, (s.issueData c).statusOf)
+    let r' ← rollupKidsWith miss cell s pe bucket hb path r.1 cs'
+    return (r'.1, Status.closed r.2 && r'.2)
+termination_by
+  ((s.presentIssues.filter (fun x => !path.contains x)).length, cs.length)
+decreasing_by
+  · exact Prod.Lex.right _ (Nat.lt_succ_self _)
+  · -- kids → visit: a fresh present kid strictly shrinks the unvisited set
+    apply Prod.Lex.left
+    apply length_filter_lt_of_mem
+    · exact (Tl.Crdt.OrSet.mem_presentElements s.issues c).mpr _hpres
+    · show (!path.contains c) = true
+      cases hpath : path.contains c with
+      | true => exact absurd hpath _hcon
+      | false => rfl
+
+end
+
+@[inline] def rollupVisit (s : State) (pe : List (IssueId × IssueId))
+    (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
+    (path : List IssueId) (memo : Std.HashMap IssueId Status) (i : IssueId) :
+    Std.HashMap IssueId Status × Status :=
+  rollupVisitWith (m := Id) (fun _ => pure ()) (fun _ _ => pure ()) s pe bucket hb path memo i
+
+@[inline] def rollupKids (s : State) (pe : List (IssueId × IssueId))
     (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
     (path : List IssueId) (memo : Std.HashMap IssueId Status) (cs : List IssueId) :
     Std.HashMap IssueId Status × Bool :=
+  rollupKidsWith (m := Id) (fun _ => pure ()) (fun _ _ => pure ()) s pe bucket hb path memo cs
+
+theorem rollupVisit_step (s : State) (pe : List (IssueId × IssueId))
+    (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
+    (path : List IssueId) (memo : Std.HashMap IssueId Status) (i : IssueId) :
+    rollupVisit s pe bucket hb path memo i =
+  match memo[i]? with
+  | some v => (memo, v)
+  | none =>
+    if (s.issueData i).statusOf = Status.Cancelled then
+      (memo.insert i Status.Cancelled, Status.Cancelled)
+    else
+      let kids := (bucket[i]?.getD []).reverse
+      if kids.isEmpty then
+        let v := (s.issueData i).statusOf
+        (memo.insert i v, v)
+      else
+        let r := rollupKids s pe bucket hb (i :: path) memo kids
+        let v := if r.2 then Status.Done else Status.Open
+        (r.1.insert i v, v) := by
+  rw [rollupVisit, rollupVisitWith]
+  cases memo[i]? <;> rfl
+
+theorem rollupKids_step (s : State) (pe : List (IssueId × IssueId))
+    (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
+    (path : List IssueId) (memo : Std.HashMap IssueId Status) (cs : List IssueId) :
+    rollupKids s pe bucket hb path memo cs =
   match cs with
   | [] => (memo, true)
   | c :: cs' =>
@@ -206,29 +274,36 @@ def rollupKids (s : State) (pe : List (IssueId × IssueId))
         else if _hpres : s.hasIssue c then rollupVisit s pe bucket hb path memo c
         else (memo, (s.issueData c).statusOf)
     let r' := rollupKids s pe bucket hb path r.1 cs'
-    (r'.1, Status.closed r.2 && r'.2)
-termination_by
-  ((s.presentIssues.filter (fun x => !path.contains x)).length, cs.length)
-decreasing_by
-  · -- kids → visit: a fresh present kid strictly shrinks the unvisited set
-    apply Prod.Lex.left
-    apply length_filter_lt_of_mem
-    · exact (Tl.Crdt.OrSet.mem_presentElements s.issues c).mpr _hpres
-    · show (!path.contains c) = true
-      cases hpath : path.contains c with
-      | true => exact absurd hpath _hcon
-      | false => rfl
-  · -- kids → kids: same path, shorter list
-    exact Prod.Lex.right _ (Nat.lt_succ_self _)
+    (r'.1, Status.closed r.2 && r'.2) := by
+  rw [rollupKids, rollupKidsWith.eq_def]
+  cases cs with
+  | nil => rfl
+  | cons c rest =>
+    dsimp only
+    cases memo[c]? with
+    | some => rfl
+    | none =>
+      by_cases hit : path.contains c = true
+      · simp only [hit, dite_true]; rfl
+      · by_cases present : s.hasIssue c <;> simp only [hit, present, dite_true, dite_false] <;> rfl
 
-end
-
-/-- The batched rollup memo: one memoized pass over every present issue,
-    threaded through a `Std.HashMap` (O(1)-amortized find/insert). -/
-def effStatusAllH (s : State) : Std.HashMap IssueId Status :=
+/-- Run every root through the same traversal, threading its memo across roots. -/
+@[specialize] def effStatusAllWith {m : Type → Type} [Monad m] (miss : IssueId → m Unit)
+    (cell : List IssueId → List IssueId → m Unit) (s : State) : m (Std.HashMap IssueId Status) :=
   let pe := s.parentEdgesFast
   let bucket := bucketBy pe
-  s.presentIssues.foldl (fun memo i => (rollupVisit s pe bucket rfl [] memo i).1) ∅
+  s.presentIssues.foldlM (fun memo i => do
+    let (next, _) ← rollupVisitWith miss cell s pe bucket rfl [] memo i
+    return next) ∅
+
+/-- The batched rollup memo, with both work observations erased. -/
+def effStatusAllH (s : State) : Std.HashMap IssueId Status :=
+  effStatusAllWith (m := Id) (fun _ => pure ()) (fun _ _ => pure ()) s
+
+theorem effStatusAllH_fold (s : State) : s.effStatusAllH =
+    s.presentIssues.foldl (fun memo i =>
+      (rollupVisit s s.parentEdgesFast (bucketBy s.parentEdgesFast) rfl [] memo i).1) ∅ :=
+  List.foldl_eq_foldlM.symm
 
 /-- The batched rollup, materialized to the canonical `AMap` once at the end
     (`amapOfHashMap`). The shipped form for the read path (ADR-0003 rollup recursion shape);
@@ -442,7 +517,7 @@ theorem rollupVisit_sound (s : State) (pe : List (IssueId × IssueId))
     ∧ (∀ (k : IssueId), (memo[k]?).isSome = true →
         ((rollupVisit s pe bucket hb path memo i).1[k]?).isSome = true)
     ∧ ((rollupVisit s pe bucket hb path memo i).1[i]?).isSome = true := by
-  unfold State.rollupVisit
+  rw [rollupVisit_step]
   cases hfind : memo[i]? with
   | some v =>
     refine ⟨hcoh, hcoh i v hfind, fun k hk => hk, ?_⟩
@@ -509,10 +584,12 @@ theorem rollupKids_sound (s : State) (pe : List (IssueId × IssueId))
     ∧ ∀ (k : IssueId), (memo[k]?).isSome = true →
         ((rollupKids s pe bucket hb (i :: path) memo cs).1[k]?).isSome = true
   | memo, [], hcoh, _ => by
-    unfold State.rollupKids
+    rw [rollupKids_step]
+    dsimp only
     exact ⟨hcoh, rfl, fun k hk => hk⟩
   | memo, c :: cs', hcoh, hcs => by
-    unfold State.rollupKids
+    rw [rollupKids_step]
+    dsimp only
     have hckid : c ∈ s.presentChildren i := hcs c (List.mem_cons_self ..)
     cases hfind : memo[c]? with
     | some v =>
@@ -574,7 +651,7 @@ theorem rollupVisit_find_hit (s : State) (pe : List (IssueId × IssueId))
     (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
     (path : List IssueId) (memo : Std.HashMap IssueId Status) (i : IssueId) (v : Status)
     (h : memo[i]? = some v) : rollupVisit s pe bucket hb path memo i = (memo, v) := by
-  unfold State.rollupVisit
+  rw [rollupVisit_step]
   rw [h]
 
 /-- Coherence of the empty memo (vacuous). -/
@@ -584,7 +661,7 @@ private theorem coherent_empty (s : State) : Coherent s ∅ := fun k v h => by
 
 /-- The batched HashMap memo is coherent: every entry is the spec's value. -/
 theorem effStatusAllH_coherent (s : State) : Coherent s s.effStatusAllH := by
-  unfold State.effStatusAllH
+  rw [effStatusAllH_fold]
   have main : ∀ (l : List IssueId) (memo : Std.HashMap IssueId Status), Coherent s memo →
       Coherent s (l.foldl (fun m j =>
         (rollupVisit s s.parentEdgesFast (bucketBy s.parentEdgesFast) rfl [] m j).1) memo) := by
@@ -602,7 +679,7 @@ theorem effStatusAllH_coherent (s : State) : Coherent s s.effStatusAllH := by
 theorem effStatusAllH_find (s : State) (i : IssueId) (hi : i ∈ s.presentIssues) :
     (s.effStatusAllH)[i]? = some (s.effectiveStatus i) := by
   have hsome : ((s.effStatusAllH)[i]?).isSome = true := by
-    unfold State.effStatusAllH
+    rw [effStatusAllH_fold]
     have main : ∀ (l : List IssueId) (memo : Std.HashMap IssueId Status), Coherent s memo →
         (i ∈ l ∨ (memo[i]?).isSome = true) →
         ((l.foldl (fun m j =>
