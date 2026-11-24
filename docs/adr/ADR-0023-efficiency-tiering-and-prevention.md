@@ -54,7 +54,12 @@ just performance" never licenses leaving a hot path uncovered, exactly as
   A refinement such as `reachBFS_eq` or `foldFast_eq_fold` establishes result
   equality. Likewise, `rollupVisit_find_hit` characterizes the returned memo and
   status on a hit. These result properties transfer correctness to the production
-  path. A bound on work inside a rollup memo miss needs its own evidence.
+  path. The batched rollup has an open structural proof obligation. Across
+  one complete `effStatusAllH` fold, each issue should be evaluated on a memo
+  miss at most once, and its child list traversed at most once. A proof must
+  count descents in the shipped traversal so that running the child loop twice
+  from the same memo violates the bound even when both runs return the same
+  result. The compiled benchmark supplies interim evidence for this bound.
 
 - **Tested — growth at the operation or compiled execution level.** Use
   deterministic operation counts where the path exposes them. Otherwise use

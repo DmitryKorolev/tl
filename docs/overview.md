@@ -666,10 +666,16 @@ node's adjacency entries once. This counts source-level expansions and the
 adjacency entries they supply. The compiled implementation and amortized hash
 and allocation costs have the separate performance evidence described above.
 `reachBFSgoWithTrace_result` proves that recording preserves the production
-result. The rollup's at-most-once work argument relies on inspecting the memo
-miss and the threading of completed results (ADR-0023). The compiled
-nested-diamond test exercises repeated descent on that path. An accepted constant-factor compromise is recorded explicitly in an ADR or
-tracked task.
+result.
+
+**Batched rollup work (open proof obligation, ADR-0023).** For one complete
+`effStatusAllH` query we currently assume that each issue is evaluated on a
+memo miss at most once and its child list is traversed at most once. Memo
+lookups can repeat when several parents share a child. The bound relies on
+threading the completed memo through siblings and roots and checking the
+active path on cycles. The nested-diamond benchmark detects repeated descent
+on its fixture. Discharging the assumption requires a work bound over the
+production traversal for every input state.
 
 The trust boundary and threat model (who may read/write, and the threats
 accepted or carried) are recorded in ADR-0014. Its tier-3 carried
