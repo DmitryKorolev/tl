@@ -2,7 +2,7 @@
 `Tests.PerfTests` — scaling assertions over synthetic logs (the standing
 algorithmic-efficiency principle, CLAUDE.md Code rules, enforced in CI).
 
-Every workhorse runs at two op scales (100 and 400, ×4) with a ratio
+Most workhorses run at two op scales (100 and 400, ×4) with a ratio
 assertion: growth must stay far below quadratic (×16) — a generous ×12 with
 a small-scale floor, so a regression to an accidental quadratic fails loudly
 while honest machine noise on a near-linear path does not (the
@@ -11,7 +11,7 @@ proofs do not carry).
 
 Covered: the cold fold (`foldFast`, a full refold with no cache), the warm
 cached materialize (the suffix-fold read path), the batched rollup
-(`effStatusAll`), the fast queue (`readyFast`), the fast diagnostics
+(`effStatusAllH`) over shallow and deep graphs with shared descendants, the fast queue (`readyFast`), the fast diagnostics
 (`cyclesFast`/`precCyclesFast`), the provenance map, and the sync line-union.
 The cold fold is now near-linear — batched canonical construction (mergeSort +
 adjacent collapse, O(N log N), `foldFast_eq_fold`) replaced the per-op
@@ -92,6 +92,30 @@ private def synthOps (n : Nat) (base : Nat := synthNow) : List ParsedOp :=
     let closes :=
       if k ≥ 32 then [mk (4 * n + k) (.close id .Done)] else []
     creat :: parents ++ blocks ++ closes)
+
+/-- Two nodes per layer, with both children shared by both parents at the
+    preceding layer. The graph grows linearly with depth while the number
+    of paths doubles. All leaves are closed, so rollup follows the full graph. -/
+private def rollupDiamondOps (depth : Nat) : List ParsedOp :=
+  let replica := (ofCrockford? stem).getD 0
+  let mk (idx : Nat) (op : WireOp) : ParsedOp :=
+    { v := op.recordVersion, op
+      stamp := ⟨(synthNow - 100000 + idx) * 2 ^ 16, replica, 10 ^ 9 + idx⟩
+      actor := some "perf" }
+  let count := 2 * depth + 1
+  let creates := (List.range count).map fun k =>
+    mk k (.create (synthId k) { title := some s!"d{k}" })
+  let edges := (List.range (2 * depth)).flatMap fun k =>
+    let layer := k / 2
+    let child := synthId (k + 1)
+    if layer == 0 then
+      [mk (count + 2 * k) (.depAdd (synthId 0, child, .Parent))]
+    else
+      [mk (count + 2 * k) (.depAdd (synthId (2 * layer - 1), child, .Parent)),
+       mk (count + 2 * k + 1) (.depAdd (synthId (2 * layer), child, .Parent))]
+  creates ++ edges ++ [
+    mk (3 * count) (.close (synthId (count - 2)) .Done),
+    mk (3 * count + 1) (.close (synthId (count - 1)) .Done)]
 
 /-- A blocks-ring over every id — one giant SCC, all issues open: the
     dense-cycle stress for the diagnostics. -/
@@ -202,6 +226,36 @@ private def ratioRow (name : String) (tSmall tBig : Nat) : Outcome :=
     (tBig ≤ 12 * floor && tBig ≤ 8000)
     s!"small={tSmall}ms big={tBig}ms"
 
+private def rollupDiamondTiming (depth reps : Nat) : IO (Nat × Bool) := do
+  let (loaded, _) := materializeCached (segsOf (rollupDiamondOps depth))
+    none false (some synthNow) (some stem)
+  let stateRef ← IO.mkRef loaded.state
+  let root := synthId 0
+  let (checksum, elapsed) ← timeMs do
+    let mut checksum := 0
+    for _ in [0:reps] do
+      -- Read through IO so the compiled loop runs a fresh rollup each time.
+      let state ← stateRef.get
+      let memo := state.effStatusAllH
+      if memo[root]? == some Status.Done then
+        checksum := checksum + memo.size
+    return checksum
+  return (elapsed, checksum == reps * (2 * depth + 1))
+
+private def rollupDiamondPerf : IO Outcome := do
+  let initialReps := 1200
+  let sample ← rollupDiamondTiming 4 initialReps
+  let sampleMs := max sample.1 1
+  let scale := (60 + sampleMs - 1) / sampleMs
+  let reps := initialReps * scale
+  let (shallow, shallowComplete) ←
+    if scale == 1 then pure sample else rollupDiamondTiming 4 reps
+  let (deep, deepComplete) ← rollupDiamondTiming 12 reps
+  return check
+    s!"batched rollup (shared descendants): depth 4 to 12 grows ≤ ×12 (small {shallow}ms, big {deep}ms)"
+    (shallowComplete && deepComplete && shallow ≥ 30 && deep ≤ 12 * shallow && deep ≤ 8000)
+    s!"complete: {shallowComplete}/{deepComplete}, small={shallow}ms big={deep}ms, reps={reps}"
+
 def perfTests : IO (List Outcome) := do
   let mut o : List Outcome := []
   let scales := [(100, 4), (400, 4)]
@@ -224,12 +278,6 @@ def perfTests : IO (List Outcome) := do
       (materializeCached segs none false (some synthNow) (some stem)).1.ops.length)
     let warm ← bench (2 * reps) (fun _ =>
       (materializeCached segs (some cache) false (some synthNow) (some stem)).1.ops.length)
-    -- `effStatusAll` at these scales is loop-invariant and small enough that the
-    -- compiler hoists it out of `bench`'s loop (0ms at any rep count), so this row
-    -- cannot be de-floor-masked through reps — it stays a floor backstop. Its
-    -- near-linear growth is pinned, by the in-process `RollupFast` theorems and by
-    -- the end-to-end binary row below (which folds it on every read).
-    let roll ← bench reps (fun _ => (State.effStatusAll s).toList.length)
     -- `ready` is near-linear (×4 ops ⇒ ~×4.4): the dominant cost was `parentEdges`
     -- doing an O(N) `hasIssue` scan per Parent edge (Θ(E·N)); `readyFast` now reads
     -- it through `parentEdgesFast` (presence via a once-built hash set, O(E),
@@ -364,7 +412,7 @@ def perfTests : IO (List Outcome) := do
     let wtomb ← bench 2500 (fun _ => wtstate.presentEdges.length)
     results := results ++ [(n, [("cold batched fold", cold),
       ("warm cached materialize", warm),
-      ("batched rollup", roll), ("fast ready queue", rdy),
+      ("fast ready queue", rdy),
       ("fast diagnostics (SCC machinery)", cyc),
       ("giant-SCC diagnostics (machinery)", rcyc),
       ("provenance map", prov), ("sync line-union", uni),
@@ -391,7 +439,7 @@ def perfTests : IO (List Outcome) := do
     o := o ++ [check
       "certificate accepted at both perf scales (healthy + giant-SCC ring, all graphs)"
       certScaleOk]
-    return o
+    return o ++ [← rollupDiamondPerf]
   | _ => return [{ name := "perf scaling setup", passed := false,
                    msg := s!"expected two scales, got {results.length}" }]
 

@@ -85,8 +85,9 @@ Tl/Kernel/              -- the verified core (no I/O)
                         --   over a hoisted parent-edge view (effStatusAll, one
                         --   pass per view) + the refinement bridge — pointwise
                         --   equal to the spec (effStatusWith_eq/isReadyWith_eq),
-                        --   so every spec theorem transfers; once-per-pass is
-                        --   rollupVisit_find_hit (ADR-0003 rollup recursion shape)
+                        --   so every spec theorem transfers. rollupVisit_find_hit
+                        --   characterizes cache hits. The compiled nested-diamond
+                        --   fixture tests scaling on shared descendants.
   RollupAcyclic.lean    --   rollup fuel-adequacy on acyclic parent graphs
   Invariant.lean        --   Invariant = valid status enum only; endpoint-existence
                         --   and acyclicity deliberately excluded (tolerated at read)

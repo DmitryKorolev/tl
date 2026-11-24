@@ -44,36 +44,25 @@ Every performance-relevant property has a home in one of three tiers; "it's
 just performance" never licenses leaving a hot path uncovered, exactly as
 "it's outside the TCB" never licenses untested shell code (ADR-0004).
 
-- **Proved — structural cost invariants, where the kernel allows.** The
-  kernel proves the *structural* facts that pin the complexity class — not a
-  literal operation count (the project has no cost monad or instrumented
-  semantics and deliberately does not add one). The provable shape is "each
-  node is evaluated once per query" (`rollupVisit_find_hit` — the memo-hit
-  short-circuit returns a completed node without re-descending), "the
-  reachability closure walks each node's out-edges exactly once via a
-  hash-visited frontier rather than re-scanning the accumulator each round"
-  (`reachBFS` / `reachBFS_eq`), "the batched fold equals the iterated fold"
-  (`foldFast` / `joinFast`). These are
-  invariants about the *algorithm's shape*. The efficient form *is* the
-  production code and the theorems are proved about it — directly where that is
-  cheapest, or through a refinement bridge to a reference where the bridge is
-  the easier proof (AGENTS.md Code rules: "whichever proves cheapest"). A
-  reference, when kept, is proof-only scaffolding, never a shipped slow path; a
-  slow implementation the fast form supersedes is retired, not carried as a
-  runtime fallback. What is *not* proved is the wall-clock: that stays in the
-  tested tier.
+- **Proved — structural cost invariants where the kernel models the work.**
+  The reachability traversal uses one expansion program with production and
+  recording interpretations. `reachBFSgoWithTrace_result` proves that recording
+  preserves the returned nodes, and `reachBFSgoTrace_flatten_nodup` bounds
+  source-level expansion requests to at most one per node for a duplicate-free
+  seed. The shared expansion primitive feeds each requested node's adjacency
+  entries into the discovery fold. This proof counts expansions at that boundary.
+  A refinement such as `reachBFS_eq` or `foldFast_eq_fold` establishes result
+  equality. Likewise, `rollupVisit_find_hit` characterizes the returned memo and
+  status on a hit. These result properties transfer correctness to the production
+  path. A bound on work inside a rollup memo miss needs its own evidence.
 
-- **Tested — op-counts pin the class, end-to-end latency pins the cost.** Two
-  distinct obligations, because each catches what the other cannot:
-  - **Operation-count assertions** over synthetic logs of growing size,
-    asserting the *growth ratio* (e.g. "×4 ops ⇒ ≤ ~×4 work," not "< Xms").
-    A class regression is a ratio that jumps; an op-count is deterministic
-    where a clock is not.
-  - **End-to-end latency of the compiled binary.** Op-counts pin the
-    in-process class but not the real cost — the decode-dominates finding
-    shows an in-process profile can mispredict the binary by a large factor,
-    and interpreted measurement is unreliable for absolutes. So the net must
-    time `./.lake/build/bin/tl` on a scaled repo, not an in-process harness.
+- **Tested — growth at the operation or compiled execution level.** Use
+  deterministic operation counts where the path exposes them. Otherwise use
+  compiled scaling tests with a measured smaller sample above the timing
+  floor. The batched rollup runs on graphs with shared descendants at
+  different depths to exercise repeated descent on a memo miss. End-to-end
+  measurements of `./.lake/build/bin/tl` on a scaled repo capture costs such
+  as decoding in the command path.
 
 - **Assumed — constant factors and the platform.** Cache locality, allocator
   behaviour, the constant in front of the `O(N)`, the wall-clock of a
@@ -120,9 +109,8 @@ read through the `View` helpers (`issueRow`/`issueObj`/`styledLine`/the
 accessor (ADR-0024); the raw accessors stay public and callable, but the
 former per-row violation is closed.
 
-The enforcement is the **coupled per-path op-count ratio row of §2**, not a
-lint. A static accessor lint was evaluated and rejected: a grep cannot
-distinguish a per-element loop from a legitimate single-issue accessor
+The enforcement is the **coupled per-path scaling row of §2**. A static
+accessor lint was evaluated and rejected: a grep cannot distinguish a per-element loop from a legitimate single-issue accessor
 (`tl show`/`tl why` read `issueData` correctly), so without a type system to
 back it the lint is false-positive-prone — exactly the flakiness this ADR
 warns against. Instead, a command path's per-issue work is pinned by a ratio
@@ -152,16 +140,14 @@ container is still linear.
 ## Consequences
 
 - **Untested-for-cost is a defect, like untested shell code.** A new hot path
-  ships with its op-count ratio row in the same change, exactly as shell code
+  ships with its scaling row in the same change, exactly as shell code
   ships with its branch tests (ADR-0004). The per-path ratio row *is* the
   guard for the accessor class (§3) — a static accessor lint was rejected as
   false-positive-prone; should one ever be added, it would not excuse a
   missing per-change ratio row.
-- **The proved tier is honest about its reach.** "Proved efficient" means the
-  structural invariant is proved (visited-once, saturation,
-  fold-equivalence); the binary's wall-clock is tested, never claimed proved.
-  No cost calculus is introduced, so the kernel's proof burden does not
-  balloon.
+- **Name the proved operation and the boundary of the proof.** Expansion
+  counts, termination measures, and result equivalence establish different
+  properties. Keep the binary's wall-clock in the tested tier.
 - **Slow forms are scaffolding, not fallbacks.** Prefer proving the fast form
   and retiring the slow one; the equivalence-bridge route is fine where it is
   the cheaper proof, but the reference it bridges to stays proof-only. This is

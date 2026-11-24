@@ -17,7 +17,7 @@ working depth) closes the inductive step, and live-cycle conservatism
 (`RollupSpec.effStatusAux_open_on_liveCycle`) makes the path cutoff *exact*:
 a re-encountered node is a member of a cycle of non-cancelled epics, whose
 effective status is `Open` — treating it as not-closed loses nothing. The
-walk's structural once-per-pass property is `rollupVisit_find_hit`.
+memo-hit result is `rollupVisit_find_hit`.
 -/
 import Tl.Kernel.RollupSat
 import Tl.Kernel.Ready
@@ -37,10 +37,10 @@ recomputes `presentIssues` (for the fuel) and `presentChildren` (a fresh
 read path is the memoized recursion below: the parent-edge view is hoisted
 once per pass, `path` (the current descent chain) detects a parent cycle at
 the exact node — a global visited set would mistake shared DAG children for
-cycles — and `memo` caches completed statuses so each node is evaluated once
-per pass. `effStatusAll_find` below proves the memo pointwise equal to
-`effectiveStatus`, so every spec theorem transfers; the structural
-once-per-pass property is `rollupVisit_find_hit`. -/
+cycles — and `memo` caches completed statuses for later callers. `effStatusAll_find`
+proves the memo pointwise equal to `effectiveStatus`. `rollupVisit_find_hit`
+characterizes the memo-hit result, and the compiled shared-descendant fixture
+exercises the cost of memo misses. -/
 
 /-- The hoisted parent-edge view: `(parent, child)` for every present `Parent`
     edge whose child is present — computed once per rollup pass. -/
@@ -569,7 +569,7 @@ decreasing_by
 
 end
 
-/-- **Once-per-pass.** A memoized node returns without recomputation. -/
+/-- A memo hit returns the original memo and the cached status. -/
 theorem rollupVisit_find_hit (s : State) (pe : List (IssueId × IssueId))
     (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
     (path : List IssueId) (memo : Std.HashMap IssueId Status) (i : IssueId) (v : Status)

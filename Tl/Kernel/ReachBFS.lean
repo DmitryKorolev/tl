@@ -342,9 +342,28 @@ private def traceExpand (succ : IssueId → List IssueId)
     (nodes : List IssueId) (vis : Std.HashSet IssueId) : BFSWork BFSDiscovery :=
   (expandFrontier succ nodes vis, [nodes])
 
+/-- Returned nodes and expansion batches from the recording interpretation. -/
+def reachBFSgoWithTrace (succ : IssueId → List IssueId)
+    (n : Nat) (vis : Std.HashSet IssueId) (accRev frontier : List IssueId) :
+    List IssueId × List (List IssueId) :=
+  reachBFSgoWith (m := BFSWork) (traceExpand succ) n vis accRev frontier
+
 def reachBFSgoTrace (succ : IssueId → List IssueId)
     (n : Nat) (vis : Std.HashSet IssueId) (accRev frontier : List IssueId) : List (List IssueId) :=
-  (reachBFSgoWith (m := BFSWork) (traceExpand succ) n vis accRev frontier).2
+  (reachBFSgoWithTrace succ n vis accRev frontier).2
+
+/-- Recording expansions preserves the result for every initial traversal state. -/
+theorem reachBFSgoWithTrace_result (succ : IssueId → List IssueId) :
+    (n : Nat) → (vis : Std.HashSet IssueId) → (accRev frontier : List IssueId) →
+    (reachBFSgoWithTrace succ n vis accRev frontier).1 = reachBFSgo succ n vis accRev frontier
+  | 0, _, _, _ => rfl
+  | n + 1, vis, accRev, frontier => by
+    by_cases empty : frontier.isEmpty = true
+    · simp only [reachBFSgoWithTrace, reachBFSgo, reachBFSgoWith, empty, ite_true]
+      rfl
+    · simp only [reachBFSgoWithTrace, reachBFSgo, reachBFSgoWith, ite_eq_right empty]
+      let next := expandFrontier succ frontier vis
+      exact reachBFSgoWithTrace_result succ n next.1 (next.2 ++ accRev) next.2.reverse
 
 /-- Read one round from the shared traversal's trace interpretation. -/
 theorem reachBFSgoTrace_succ (succ : IssueId → List IssueId) (n : Nat)
@@ -354,9 +373,9 @@ theorem reachBFSgoTrace_succ (succ : IssueId → List IssueId) (n : Nat)
         let next := (frontier.flatMap succ).foldl bfsStepFn (vis, [])
         frontier :: reachBFSgoTrace succ n next.1 (next.2 ++ accRev) next.2.reverse := by
   by_cases empty : frontier.isEmpty = true
-  · simp only [reachBFSgoTrace, reachBFSgoWith, empty, ite_true]
+  · simp only [reachBFSgoTrace, reachBFSgoWithTrace, reachBFSgoWith, empty, ite_true]
     rfl
-  · simp only [reachBFSgoTrace, reachBFSgoWith, ite_eq_right empty]
+  · simp only [reachBFSgoTrace, reachBFSgoWithTrace, reachBFSgoWith, ite_eq_right empty]
     rfl
 
 /-- **The shipped O(V+E) reachability engine** (ADR-0024 indexed views): each

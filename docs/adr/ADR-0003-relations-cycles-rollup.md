@@ -107,10 +107,8 @@ present-issue-count fuel) is the *spec*; the shipped read path is the memoized
 shape `effectiveStatus (visiting, memo) i` (`Tl/Kernel/RollupFast.lean`), where
 `visiting` is the *current recursion path* — it detects a parent cycle at the
 exact node, and must not be a global visited set, which would mistake shared
-DAG children for cycles — and `memo` caches completed statuses so each node is
-evaluated once per query (an unmemoized descent would re-evaluate shared
-descendants per parent on diamond-shaped parent DAGs). Semantics are identical
-to the spec: manual `Cancelled` precedence, a cycle-trapped epic falls back
+DAG children for cycles — and `memo` lets later parents reuse completed
+statuses for shared descendants. Semantics are identical to the spec: manual `Cancelled` precedence, a cycle-trapped epic falls back
 conservatively (never `Done`), dangling children stay inert. The proof
 obligations are discharged via the characterization route: the recurrence is
 proved *unconditionally* (`RollupSat.effectiveStatus_recurrence`, fuel
@@ -119,11 +117,9 @@ path cutoff is proved *exact* (a re-encountered node is on a live cycle, hence
 `Open` — `effStatusAux_open_on_liveCycle`), and the refinement bridge
 (`effStatusWith_eq`) makes the fast form pointwise equal to the spec, so the
 acyclic-exactness and never-`Done` theorems transfer rather than being
-re-proved. The once-per-query property (an id, once in `memo`, is never
-recomputed) is itself a proved theorem (`rollupVisit_find_hit`) — the
-recommended form of the performance claim; wall-clock of the compiled binary
-stays tested, never proved. No unmemoized version ships (a reference function
-is admissible proof scaffolding, not a shipped fallback).
+re-proved. `rollupVisit_find_hit` proves that a hit returns the original
+memo and cached value. A compiled scaling test over nested diamonds checks
+the cost of repeated descent through shared descendants (ADR-0023).
 
 ### 4. Multi-parent is the third reported condition
 
