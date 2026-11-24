@@ -653,24 +653,19 @@ On the efficiency axis (ADR-0023/0024), the analogous tier-3 carried assumption 
 allocator behaviour, the constant in front of an `O(N)`, `Std.HashSet`/`HashMap`
 amortized-O(1) (hash distribution, resizing), and per-syscall wall-clock are
 neither proved nor pinned by the ratio tests (which bound growth, not absolutes).
-For the shared reachability engine the operation *structure* is proved: `Tl/Kernel/ReachFrontier.lean` shows the BFS frontiers partition
-the reachable set — pairwise disjoint, union = the closure, each ⊆ `presentIssues`
-— so every reachable node lands in exactly one frontier. That partition
-characterizes any correct engine's output, so the guard against an
-output-changing regression is `reachBFSgo_eq`. The *work-shape*
-tooth on top is over the engine's actual per-round `flatMap succ` input list:
-`reachExpandTrace_eq` proves it equals those disjoint frontiers for the
-list-reference engine, and `reachBFSgoTrace_flatten_nodup` carries the same to the
-shipped `reachBFSgo` (instrumenting its real recursion, early-exit and all) — the
-fold inputs of the engine that runs flatten to a duplicate-free list, so each
-node's out-edges fold exactly once (≤ E / ≤ V). A whole-accumulator re-scan
-(Θ(V·E)) recursion folds over the entire `reachClosure k` each round, so its
-faithful trace is the nested closures, not the fresh layers, and these proofs fail
-to compile — regressing the engine's recursion to one breaks the build, not just a
-perf row (`reachBFSgo_eq` is output-only and would not catch it). What remains
-carried is only the step from that per-operation count to wall-clock — the
-amortized-O(1) hash primitives above. An accepted constant-factor
-compromise is recorded explicitly — an ADR or a tracked task — never silently.
+For the shared reachability engine, `reachBFSgo_eq` proves the result
+matches the list reference. Production and the work proof use a single traversal
+parameterized by an expansion operation. The identity interpretation consumes
+the successor entries in the discovery fold. The trace interpretation calls the
+same operation and records its input nodes. `reachBFSgoTrace_succ` derives
+the one-round trace equation from that traversal. For a duplicate-free seed,
+`reachBFSgoTrace_flatten_nodup` proves that the expansion requests contain each
+node at most once, so the shared discovery primitive consumes each requested
+node's adjacency entries once. This counts source-level expansions and the
+adjacency entries they supply. The compiled implementation and amortized hash
+and allocation costs have the separate performance evidence described above.
+An accepted constant-factor compromise is recorded explicitly in an ADR or
+tracked task.
 
 The trust boundary and threat model (who may read/write, and the threats
 accepted or carried) are recorded in ADR-0014. Its tier-3 carried

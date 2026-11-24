@@ -3,49 +3,17 @@
 and the proved "processed-once" structural invariant (ADR-0023 efficiency tiering,
 the *provable-shape* tier).
 
-The shipped engine `reachBFSgo` (ReachBFS.lean) expands one *frontier* per round —
-the nodes discovered last round — testing membership against a `Std.HashSet`. This
-module names that frontier sequence (`reachFrontier`, the recurrence the engine
-threads, proved equal to one round's `bfsLayer`) and proves the structure that pins
-its complexity class as a plain proposition (no cost semantics):
+The reference frontier sequence partitions the reachable set:
+`reachClosure_eq_flatMap_frontier` concatenates it in BFS order,
+`reachFrontier_disjoint` makes its layers pairwise disjoint, and
+`reachFrontier_subset_present` bounds them by the present issue universe.
 
-  - `reachClosure_eq_flatMap_frontier` — the frontiers, concatenated in BFS order,
-    are the reachable set: `reachClosure n = ⋃ k≤n reachFrontier k` (as lists).
-  - `reachFrontier_disjoint` — the frontiers are pairwise disjoint: a node in one
-    layer is in no other. With the concatenation above, every reachable node lands
-    in exactly one frontier (`reachClosure_mem_unique_frontier`).
-  - `reachFrontier_subset_present` — each frontier ⊆ `presentIssues`.
-  - `reachExpanded_nodup` — across a run the layers expanded are duplicate-free.
-  - `reachExpandTrace_eq` — the reference engine's actual per-round `flatMap succ`
-    input list equals `reachFrontier 0 … (n-1)`.
-  - `reachBFSgoTrace_flatten_nodup` — the shipped engine's actual per-round fold
-    inputs flatten to a duplicate-free list ⇒ each node's out-edges folded once.
-
-Three layers of claim, kept distinct to avoid overstating (a prior review caught a
-*false* O(V+E) structural claim in this epic, and a follow-up caught the work-shape
-guard being stated only over the reference engine):
-  • The partition theorems hold of the reachable set's BFS layering and so of any
-    correct engine's output — they do not by themselves forbid a Θ(V·E) engine.
-    The guard against an output-changing regression remains `reachBFSgo_eq`.
-  • `reachExpandTrace_eq` is the *work-shape* guard over the list-reference engine
-    `reachBFSLgo`: an equation over its per-round fold-input list, which a
-    whole-accumulator re-scan recursion (folding over the entire `reachClosure k`)
-    cannot satisfy — its faithful trace is the nested closures, not the fresh layers.
-  • `reachBFSgoTrace_flatten_nodup` carries the same tooth to the shipped HashSet
-    engine `reachBFSgo` (`reachBFSgoTrace` instruments its real recursion, early-exit
-    and all): the actual fold inputs of the engine that runs flatten to a
-    duplicate-free list. Since `reachBFSgo_eq` is output-only, this — not it — is what
-    forbids a re-scan rewrite of the shipped recursion.
-
-Tier boundary (ADR-0023): this proves the operation structure (each node/edge
-processed once). The per-operation → wall-clock gap, and `Std.HashSet`/`HashMap`
-amortized-O(1) (hash distribution, resizing), stay tested plus a tier-3 carried
-assumption (docs/overview.md, Trusted) — the same status as the system clock.
-
-Stated over the list-reference engine `reachBFSLgo` / the spec `reachClosure`; the
-shipped HashSet engine equals them (`reachBFSgo_eq` / `reachBFS_eq`), so the
-structure transfers to the compiled path. Seeds are duplicate-free at every call
-site (singletons / OR-Set adjacency), as the partition needs.
+`reachBFSgoTrace` records expansion batches from the same traversal that
+`reachBFSgo` executes. Its flattened batches agree with the reference frontiers
+(`reachBFSgoTrace_flatten`) and are duplicate-free for duplicate-free seeds
+(`reachBFSgoTrace_flatten_nodup`). Each batch feeds its adjacency entries to the
+shared discovery fold. The theorem concerns these source-level operations.
+Compiled latency and hash table costs have the separate ADR-0023 evidence.
 -/
 import Tl.Kernel.ReachBFS
 
@@ -198,23 +166,9 @@ theorem reachExpanded_nodup (succ : IssueId → List IssueId) (seed : List Issue
     rw [← reachClosure_eq_flatMap_frontier succ seed hnd m]
     exact reachClosure_nodup succ seed hnd m
 
-/-! ## Engine-coupled: the per-round fold inputs are the frontiers
+/-! ## Reference expansion sequence -/
 
-The theorems above are about `reachFrontier` and `reachClosure` — true of the
-reachable-set's BFS layering, hence of any correct engine's output. The guard
-that distinguishes the O(V+E) frontier engine from a Θ(V·E) whole-accumulator
-re-scan is an equation over the engine's *per-round `flatMap succ` input list*:
-`reachExpandTrace` instruments `reachBFSLgo`'s recursion (the `acc ++ bfsLayer …`
-/ `bfsLayer …` threading and the recorded `frontier` are copied verbatim).
-`reachExpandTrace_eq` then proves those inputs are exactly the disjoint
-`reachFrontier`s — a statement a re-scan recursion (per-round input = the whole
-`reachClosure k`) cannot satisfy, so regressing the recursion breaks this proof.
-This is the work-shape guard over the list-reference engine; the next section
-(`reachBFSgoTrace_*`) carries it to the shipped `reachBFSgo`, since `reachBFSgo_eq`
-relates the two only by output. -/
-
-/-- The per-round `flatMap succ` input the list-reference engine expands, traced in
-    round order — `reachBFSLgo`'s recursion with the expanded `frontier` recorded. -/
+/-- A reference sequence defined by the list engine's layer recurrence. -/
 def reachExpandTrace (succ : IssueId → List IssueId) :
     Nat → List IssueId → List IssueId → List (List IssueId)
   | 0, _, _ => []
@@ -241,19 +195,14 @@ theorem reachExpandTrace_frontier (succ : IssueId → List IssueId) (seed : List
       ← reach_frontier_decomp succ seed hnd k,
       reachExpandTrace_frontier succ seed hnd n (k + 1), List.range'_succ, List.map_cons]
 
-/-- **The engine expands exactly `reachFrontier 0 … (n-1)`** — an equation over the
-    actual per-round fold inputs. A whole-accumulator re-scan recursion expands the
-    nested `reachClosure k` instead, so it fails this equation. -/
+/-- The reference expansion sequence lists frontiers 0 through n − 1. -/
 theorem reachExpandTrace_eq (succ : IssueId → List IssueId) (seed : List IssueId)
     (hnd : seed.Nodup) (n : Nat) :
     reachExpandTrace succ n seed seed = (List.range n).map (reachFrontier succ seed) := by
   rw [List.range_eq_range']
   exact reachExpandTrace_frontier succ seed hnd n 0
 
-/-- **Each node's out-edges folded once (engine-coupled).** The flattened per-round
-    expansion inputs are duplicate-free — each reachable node is expanded in exactly
-    one round (≤ E edge-examinations, ≤ V node-insertions). This is false for a
-    re-scan engine, whose per-round inputs are the overlapping nested closures. -/
+/-- The flattened reference sequence contains each expanded node at most once. -/
 theorem reachExpandTrace_flatten_nodup (succ : IssueId → List IssueId) (seed : List IssueId)
     (hnd : seed.Nodup) (n : Nat) :
     (reachExpandTrace succ n seed seed).flatten.Nodup := by
@@ -261,16 +210,7 @@ theorem reachExpandTrace_flatten_nodup (succ : IssueId → List IssueId) (seed :
   show ((List.range n).flatMap (reachFrontier succ seed)).Nodup
   exact reachExpanded_nodup succ seed hnd n
 
-/-! ## The shipped HashSet engine expands the same frontiers
-
-The trace above is over the list-reference `reachBFSLgo`; `reachBFSgo_eq` couples
-`reachBFSgo` to it only by output equality, so on its own it would not catch a
-`reachBFSgo` rewritten to re-scan whole closures while returning the same list.
-This section closes that gap: `reachBFSgoTrace` instruments the shipped engine's
-recursion (HashSet visited, early-exit), and `reachBFSgoTrace_flatten_nodup` proves
-its actual per-round fold inputs are duplicate-free — the work-shape guard over the
-engine that really runs. A re-scan rewrite of `reachBFSgo`'s recursion records the
-nested closures, whose flatten is not duplicate-free, so it fails to compile. -/
+/-! ## Expansion events of the shared traversal -/
 
 /-- A trailing empty frontier contributes nothing: every later layer is empty. -/
 theorem reachExpandTrace_nil_flatten (succ : IssueId → List IssueId) :
@@ -282,18 +222,6 @@ theorem reachExpandTrace_nil_flatten (succ : IssueId → List IssueId) :
     rw [show bfsLayer succ acc ([] : List IssueId) = [] from rfl, List.append_nil,
       List.flatten_cons, List.nil_append, reachExpandTrace_nil_flatten succ n acc]
 
-/-- The per-round `flatMap succ` input the shipped engine `reachBFSgo` expands, traced
-    in round order — `reachBFSgo`'s recursion (HashSet visited, early-exit) with the
-    expanded `frontier` recorded. -/
-def reachBFSgoTrace (succ : IssueId → List IssueId) :
-    Nat → Std.HashSet IssueId → List IssueId → List IssueId → List (List IssueId)
-  | 0, _, _, _ => []
-  | n + 1, vis, accRev, frontier =>
-    if frontier.isEmpty then []
-    else frontier :: reachBFSgoTrace succ n ((frontier.flatMap succ).foldl bfsStepFn (vis, [])).1
-      (((frontier.flatMap succ).foldl bfsStepFn (vis, [])).2 ++ accRev)
-      ((frontier.flatMap succ).foldl bfsStepFn (vis, [])).2.reverse
-
 /-- The shipped engine's recorded inputs flatten to the same nodes as the reference's
     (the early-exit only drops trailing empty layers) — a representation refinement
     reusing `reachBFSgo_eq`'s visited-set invariant (`bfsFold_spec`). -/
@@ -304,21 +232,12 @@ theorem reachBFSgoTrace_flatten (succ : IssueId → List IssueId) :
       = (reachExpandTrace succ n accRev.reverse frontier).flatten
   | 0, _, _, _, _ => rfl
   | n + 1, vis, accRev, frontier, hvis => by
+    rw [reachBFSgoTrace_succ]
     by_cases hfe : frontier.isEmpty = true
     · have hfnil : frontier = [] := List.isEmpty_iff.mp hfe
-      show (if frontier.isEmpty then [] else
-              frontier :: reachBFSgoTrace succ n ((frontier.flatMap succ).foldl bfsStepFn (vis, [])).1
-                (((frontier.flatMap succ).foldl bfsStepFn (vis, [])).2 ++ accRev)
-                ((frontier.flatMap succ).foldl bfsStepFn (vis, [])).2.reverse).flatten
-         = (reachExpandTrace succ (n + 1) accRev.reverse frontier).flatten
       rw [ite_eq_left hfe, hfnil]
       exact (reachExpandTrace_nil_flatten succ (n + 1) accRev.reverse).symm
-    · show (if frontier.isEmpty then [] else
-              frontier :: reachBFSgoTrace succ n ((frontier.flatMap succ).foldl bfsStepFn (vis, [])).1
-                (((frontier.flatMap succ).foldl bfsStepFn (vis, [])).2 ++ accRev)
-                ((frontier.flatMap succ).foldl bfsStepFn (vis, [])).2.reverse).flatten
-         = (reachExpandTrace succ (n + 1) accRev.reverse frontier).flatten
-      rw [ite_eq_right hfe]
+    · rw [ite_eq_right hfe]
       obtain ⟨hout, hvis'⟩ := bfsFold_spec (frontier.flatMap succ) accRev.reverse [] vis
         (fun z => by rw [List.append_nil]; exact hvis z)
       have hlayer : ((frontier.flatMap succ).foldl bfsStepFn (vis, [])).2
@@ -343,11 +262,9 @@ theorem reachBFSgoTrace_flatten (succ : IssueId → List IssueId) :
       rw [reachBFSgoTrace_flatten succ n _ _ _ hp1, hlayer, List.reverse_append,
         List.reverse_reverse]
 
-/-- **Each node's out-edges folded once — over the shipped engine.** The actual
-    per-round fold inputs of `reachBFSgo` flatten to a duplicate-free list. A
-    whole-accumulator re-scan recursion records the nested `reachClosure k` instead,
-    whose flatten repeats nodes, so this proof fails — the build-time work-shape guard
-    over the engine that runs. -/
+/-- With a duplicate-free seed, the shared traversal requests each node's
+    expansion at most once. Each request uses the same discovery operation in
+    production and in the trace interpretation. -/
 theorem reachBFSgoTrace_flatten_nodup (succ : IssueId → List IssueId) (seed : List IssueId)
     (hnd : seed.Nodup) (n : Nat) :
     (reachBFSgoTrace succ n (hashSetOf seed) seed.reverse seed).flatten.Nodup := by

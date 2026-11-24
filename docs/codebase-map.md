@@ -111,11 +111,11 @@ Tl/Kernel/              -- the verified core (no I/O)
                         --   (ADR-0023 provable-shape tier): the BFS frontiers
                         --   (reachFrontier) partition the reachable set — disjoint,
                         --   union = reachClosure, each ⊆ presentIssues — so each node
-                        --   lands in exactly one frontier. Work-shape tooth over the
-                        --   shipped engine: reachBFSgoTrace_flatten_nodup — reachBFSgo's
-                        --   real per-round fold inputs flatten dup-free; a Θ(V·E)
-                        --   re-scan recursion (nested closures) fails it. (reachBFSgo_eq
-                        --   is output-only.) reachExpandTrace_eq is the reference twin.
+                        --   lands in exactly one frontier. Production and trace
+                        --   interpret the same traversal and discovery operation.
+                        --   reachBFSgoTrace_succ derives the recorded expansion
+                        --   input for one round. reachBFSgoTrace_flatten_nodup
+                        --   proves each node is requested at most once.
   Path.lean             --   blocksPath: a total witness-path extractor over present
                         --   blocks edges (the ordered companion to why's reach⁺ set,
                         --   ADR-0004 thm 10 companion). A parent-recording frontier

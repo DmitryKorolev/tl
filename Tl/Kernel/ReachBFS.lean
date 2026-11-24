@@ -300,19 +300,64 @@ theorem bfsFold_spec : ∀ (ys S r : List IssueId) (v : Std.HashSet IssueId),
            from rfl,
         List.reverse_cons, List.append_assoc, List.singleton_append]
 
-/-- The shipped frontier closure (HashSet visited, reverse-built output). The
-    `frontier.isEmpty` guard makes the `fuel` a totality backstop rather than the
-    iteration count: at saturation the frontier is empty, so the worklist stops
-    instead of spinning the remaining `~V` trivial rounds (`reachBFSgo_eq` proves
-    this preserves the result — the reference is stationary on an empty frontier). -/
-def reachBFSgo (succ : IssueId → List IssueId) :
-    Nat → Std.HashSet IssueId → List IssueId → List IssueId → List IssueId
-  | 0, _vis, accRev, _frontier => accRev.reverse
-  | n + 1, vis, accRev, frontier =>
-    if frontier.isEmpty then accRev.reverse
+private abbrev BFSDiscovery := Std.HashSet IssueId × List IssueId
+
+/-- One expansion looks up each listed node's successors and feeds each resulting
+    adjacency entry to the discovery fold. Both interpretations use this operation. -/
+@[inline] private def expandFrontier (succ : IssueId → List IssueId)
+    (nodes : List IssueId) (vis : Std.HashSet IssueId) : BFSDiscovery :=
+  (nodes.flatMap succ).foldl bfsStepFn (vis, [])
+
+/-- The single traversal for both production and the work proof. Its expansion
+    operation provides discovered nodes; the traversal has no adjacency lookup
+    of its own. Fuel bounds the recursion, and an empty frontier ends it early. -/
+@[specialize] private def reachBFSgoWith {m : Type → Type} [Monad m]
+    (expand : List IssueId → Std.HashSet IssueId → m BFSDiscovery) :
+    Nat → Std.HashSet IssueId → List IssueId → List IssueId → m (List IssueId)
+  | 0, _, accRev, _ => pure accRev.reverse
+  | n + 1, vis, accRev, frontier => do
+    if frontier.isEmpty then
+      pure accRev.reverse
     else
-      let p := (frontier.flatMap succ).foldl bfsStepFn (vis, [])
-      reachBFSgo succ n p.1 (p.2 ++ accRev) p.2.reverse
+      let (seen, discovered) ← expand frontier vis
+      reachBFSgoWith expand n seen (discovered ++ accRev) discovered.reverse
+
+/-- Production specializes the traversal to the identity monad. -/
+def reachBFSgo (succ : IssueId → List IssueId)
+    (n : Nat) (vis : Std.HashSet IssueId) (accRev frontier : List IssueId) : List IssueId :=
+  reachBFSgoWith (m := Id) (expandFrontier succ) n vis accRev frontier
+
+private abbrev BFSWork (α : Type) := α × List (List IssueId)
+
+private instance : Monad BFSWork where
+  pure value := (value, [])
+  bind step next :=
+    let (value, expanded) := step
+    let (result, following) := next value
+    (result, expanded ++ following)
+
+/-- Interpret the same expansion operation with a record of its actual input.
+    The trace records one batch for each expansion requested by the traversal. -/
+private def traceExpand (succ : IssueId → List IssueId)
+    (nodes : List IssueId) (vis : Std.HashSet IssueId) : BFSWork BFSDiscovery :=
+  (expandFrontier succ nodes vis, [nodes])
+
+def reachBFSgoTrace (succ : IssueId → List IssueId)
+    (n : Nat) (vis : Std.HashSet IssueId) (accRev frontier : List IssueId) : List (List IssueId) :=
+  (reachBFSgoWith (m := BFSWork) (traceExpand succ) n vis accRev frontier).2
+
+/-- Read one round from the shared traversal's trace interpretation. -/
+theorem reachBFSgoTrace_succ (succ : IssueId → List IssueId) (n : Nat)
+    (vis : Std.HashSet IssueId) (accRev frontier : List IssueId) :
+    reachBFSgoTrace succ (n + 1) vis accRev frontier =
+      if frontier.isEmpty then [] else
+        let next := (frontier.flatMap succ).foldl bfsStepFn (vis, [])
+        frontier :: reachBFSgoTrace succ n next.1 (next.2 ++ accRev) next.2.reverse := by
+  by_cases empty : frontier.isEmpty = true
+  · simp only [reachBFSgoTrace, reachBFSgoWith, empty, ite_true]
+    rfl
+  · simp only [reachBFSgoTrace, reachBFSgoWith, ite_eq_right empty]
+    rfl
 
 /-- **The shipped O(V+E) reachability engine** (ADR-0024 indexed views): each
     round expands only the frontier, walking each node's out-edges once and

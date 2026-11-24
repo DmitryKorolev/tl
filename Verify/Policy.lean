@@ -89,6 +89,8 @@ def landmarkTheorems : Array Name := #[
   `Tl.Kernel.State.ready_sorted,
   `Tl.Kernel.liveness,
   `Tl.Kernel.deadlock_exists,
+  `Tl.Kernel.State.reachBFSgoTrace_succ,
+  `Tl.Kernel.State.reachBFSgoTrace_flatten_nodup,
   `Tl.Kernel.onCycle_kindSucc_iff,
   `Tl.Kernel.onCycle_precSucc_iff,
   `Tl.Kernel.State.sccWitnesses_same_witness_iff,
