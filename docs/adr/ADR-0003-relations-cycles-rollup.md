@@ -118,7 +118,8 @@ path cutoff is proved *exact* (a re-encountered node is on a live cycle, hence
 (`effStatusWith_eq`) makes the fast form pointwise equal to the spec, so the
 acyclic-exactness and never-`Done` theorems transfer rather than being
 re-proved. `rollupVisit_find_hit` proves that a hit returns the original
-memo and cached value. A compiled scaling test over nested diamonds checks
+memo and cached value. Across all roots, `effStatusAllCount_le_one` bounds each
+issue’s evaluations on a miss and each child-list position’s visits to one. A compiled scaling test over nested diamonds checks
 the cost of repeated descent through shared descendants (ADR-0023).
 
 ### 4. Multi-parent is the third reported condition

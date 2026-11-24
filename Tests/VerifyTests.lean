@@ -397,6 +397,8 @@ private def policyTests : List Outcome :=
         `Tl.Kernel.liveness,
         `Tl.Kernel.deadlock_exists,
         `Tl.Kernel.State.reachBFSgoWithTrace_result,
+        `Tl.Kernel.State.effStatusAllCount_result,
+        `Tl.Kernel.State.effStatusAllCount_le_one,
         `Tl.Kernel.State.reachBFSgoTrace_succ,
         `Tl.Kernel.State.reachBFSgoTrace_flatten_nodup,
         `Tl.Kernel.onCycle_kindSucc_iff,

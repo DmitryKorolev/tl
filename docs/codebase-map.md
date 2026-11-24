@@ -88,6 +88,8 @@ Tl/Kernel/              -- the verified core (no I/O)
                         --   so every spec theorem transfers. rollupVisit_find_hit
                         --   characterizes cache hits. The compiled nested-diamond
                         --   fixture tests scaling on shared descendants.
+  RollupWork.lean       --   counting an issue’s misses or one child-list position
+                        --   preserves the memo and yields at most one per query.
   RollupAcyclic.lean    --   rollup fuel-adequacy on acyclic parent graphs
   Invariant.lean        --   Invariant = valid status enum only; endpoint-existence
                         --   and acyclicity deliberately excluded (tolerated at read)

@@ -39,8 +39,8 @@ once per pass, `path` (the current descent chain) detects a parent cycle at
 the exact node — a global visited set would mistake shared DAG children for
 cycles — and `memo` caches completed statuses for later callers. `effStatusAll_find`
 proves the memo pointwise equal to `effectiveStatus`. `rollupVisit_find_hit`
-characterizes the memo-hit result, and the compiled shared-descendant fixture
-exercises the cost of memo misses. -/
+characterizes the memo-hit result. `RollupWork` bounds misses and child probes
+across the full query by interpreting this traversal with a counter. -/
 
 /-- The hoisted parent-edge view: `(parent, child)` for every present `Parent`
     edge whose child is present — computed once per rollup pass. -/
@@ -149,6 +149,13 @@ theorem filter_path_cons (l : List IssueId) (path : List IssueId) (i : IssueId) 
   rw [List.contains_cons, Bool.not_or, Bool.and_comm]
   rfl
 
+/-- Read the current child's memo entry. The path identifies its parent and
+    the remaining siblings identify its position. The identity interpretation
+    needs only the child and memo; the counting interpretation observes the
+    same lookup as the loop consumes its result. -/
+abbrev RollupChildProbe (m : Type → Type) :=
+  List IssueId → IssueId → List IssueId → Std.HashMap IssueId Status → m (Option Status)
+
 mutual
 
 /-- Memoized rollup of one node. `path` is the descent chain (head = the
@@ -158,24 +165,23 @@ mutual
     not just conservative. Entered only with `i ∉ path`. Terminates
     lexicographically: descending into a fresh present kid shrinks the
     unvisited-present set; walking the kid list shrinks the list. -/
-@[specialize] def rollupVisitWith {m : Type → Type} [Monad m] (miss : IssueId → m Unit)
-    (cell : List IssueId → List IssueId → m Unit) (s : State) (pe : List (IssueId × IssueId))
+@[specialize] def rollupVisitWith {m : Type → Type} [Monad m] (readStatus : IssueId → m Status)
+    (probeChild : RollupChildProbe m) (s : State) (pe : List (IssueId × IssueId))
     (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
     (path : List IssueId) (memo : Std.HashMap IssueId Status) (i : IssueId) :
     m (Std.HashMap IssueId Status × Status) :=
   match memo[i]? with
   | some v => pure (memo, v)
   | none => do
-    miss i
-    if (s.issueData i).statusOf = Status.Cancelled then
+    let stored ← readStatus i
+    if stored = Status.Cancelled then
       return (memo.insert i Status.Cancelled, Status.Cancelled)
     else
       let kids := (bucket[i]?.getD []).reverse
       if kids.isEmpty then
-        let v := (s.issueData i).statusOf
-        return (memo.insert i v, v)
+        return (memo.insert i stored, stored)
       else
-        let r ← rollupKidsWith miss cell s pe bucket hb (i :: path) memo kids
+        let r ← rollupKidsWith readStatus probeChild s pe bucket hb (i :: path) memo kids
         let v := if r.2 then Status.Done else Status.Open
         return (r.1.insert i v, v)
 termination_by
@@ -193,23 +199,23 @@ decreasing_by
     the path is a cycle re-encounter (`Open`, exact — see `rollupVisit`); a
     non-present kid cannot arise from `kidsOfEdges` and reads its stored
     status without recursing (defensive arm, unreachable in `effStatusAll`). -/
-@[specialize] def rollupKidsWith {m : Type → Type} [Monad m] (miss : IssueId → m Unit)
-    (cell : List IssueId → List IssueId → m Unit) (s : State) (pe : List (IssueId × IssueId))
+@[specialize] def rollupKidsWith {m : Type → Type} [Monad m] (readStatus : IssueId → m Status)
+    (probeChild : RollupChildProbe m) (s : State) (pe : List (IssueId × IssueId))
     (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
     (path : List IssueId) (memo : Std.HashMap IssueId Status) (cs : List IssueId) :
     m (Std.HashMap IssueId Status × Bool) :=
   match cs with
   | [] => pure (memo, true)
   | c :: cs' => do
-    cell path (c :: cs')
+    let cached ← probeChild path c cs' memo
     let r ←
-      match memo[c]? with
+      match cached with
       | some v => pure (memo, v)
       | none =>
         if _hcon : path.contains c then pure (memo, Status.Open)
-        else if _hpres : s.hasIssue c then rollupVisitWith miss cell s pe bucket hb path memo c
+        else if _hpres : s.hasIssue c then rollupVisitWith readStatus probeChild s pe bucket hb path memo c
         else pure (memo, (s.issueData c).statusOf)
-    let r' ← rollupKidsWith miss cell s pe bucket hb path r.1 cs'
+    let r' ← rollupKidsWith readStatus probeChild s pe bucket hb path r.1 cs'
     return (r'.1, Status.closed r.2 && r'.2)
 termination_by
   ((s.presentIssues.filter (fun x => !path.contains x)).length, cs.length)
@@ -230,13 +236,15 @@ end
     (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
     (path : List IssueId) (memo : Std.HashMap IssueId Status) (i : IssueId) :
     Std.HashMap IssueId Status × Status :=
-  rollupVisitWith (m := Id) (fun _ => pure ()) (fun _ _ => pure ()) s pe bucket hb path memo i
+  rollupVisitWith (m := Id) (fun i => pure (s.issueData i).statusOf)
+    (fun _ c _ memo => pure memo[c]?) s pe bucket hb path memo i
 
 @[inline] def rollupKids (s : State) (pe : List (IssueId × IssueId))
     (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
     (path : List IssueId) (memo : Std.HashMap IssueId Status) (cs : List IssueId) :
     Std.HashMap IssueId Status × Bool :=
-  rollupKidsWith (m := Id) (fun _ => pure ()) (fun _ _ => pure ()) s pe bucket hb path memo cs
+  rollupKidsWith (m := Id) (fun i => pure (s.issueData i).statusOf)
+    (fun _ c _ memo => pure memo[c]?) s pe bucket hb path memo cs
 
 theorem rollupVisit_step (s : State) (pe : List (IssueId × IssueId))
     (bucket : Std.HashMap IssueId (List IssueId)) (hb : bucket = bucketBy pe)
@@ -279,7 +287,7 @@ theorem rollupKids_step (s : State) (pe : List (IssueId × IssueId))
   cases cs with
   | nil => rfl
   | cons c rest =>
-    dsimp only
+    dsimp only [Bind.bind, Pure.pure, Id.instMonad]
     cases memo[c]? with
     | some => rfl
     | none =>
@@ -288,17 +296,18 @@ theorem rollupKids_step (s : State) (pe : List (IssueId × IssueId))
       · by_cases present : s.hasIssue c <;> simp only [hit, present, dite_true, dite_false] <;> rfl
 
 /-- Run every root through the same traversal, threading its memo across roots. -/
-@[specialize] def effStatusAllWith {m : Type → Type} [Monad m] (miss : IssueId → m Unit)
-    (cell : List IssueId → List IssueId → m Unit) (s : State) : m (Std.HashMap IssueId Status) :=
+@[specialize] def effStatusAllWith {m : Type → Type} [Monad m] (readStatus : IssueId → m Status)
+    (probeChild : RollupChildProbe m) (s : State) : m (Std.HashMap IssueId Status) :=
   let pe := s.parentEdgesFast
   let bucket := bucketBy pe
   s.presentIssues.foldlM (fun memo i => do
-    let (next, _) ← rollupVisitWith miss cell s pe bucket rfl [] memo i
+    let (next, _) ← rollupVisitWith readStatus probeChild s pe bucket rfl [] memo i
     return next) ∅
 
 /-- The batched rollup memo, with both work observations erased. -/
 def effStatusAllH (s : State) : Std.HashMap IssueId Status :=
-  effStatusAllWith (m := Id) (fun _ => pure ()) (fun _ _ => pure ()) s
+  effStatusAllWith (m := Id) (fun i => pure (s.issueData i).statusOf)
+    (fun _ c _ memo => pure memo[c]?) s
 
 theorem effStatusAllH_fold (s : State) : s.effStatusAllH =
     s.presentIssues.foldl (fun memo i =>

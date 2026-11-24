@@ -54,12 +54,12 @@ just performance" never licenses leaving a hot path uncovered, exactly as
   A refinement such as `reachBFS_eq` or `foldFast_eq_fold` establishes result
   equality. Likewise, `rollupVisit_find_hit` characterizes the returned memo and
   status on a hit. These result properties transfer correctness to the production
-  path. The batched rollup has an open structural proof obligation. Across
-  one complete `effStatusAllH` fold, each issue should be evaluated on a memo
-  miss at most once, and its child list traversed at most once. A proof must
-  count descents in the shipped traversal so that running the child loop twice
-  from the same memo violates the bound even when both runs return the same
-  result. The compiled benchmark supplies interim evidence for this bound.
+  path. The batched rollup uses a shared traversal across all roots.
+  `effStatusAllCount_result` proves that counting any selected event preserves
+  the production memo. `effStatusAllCount_le_one` bounds both kinds of event:
+  an issue entering evaluation on a memo miss and the child loop consuming a
+  particular position in a parent's list. Either occurs at most once per query,
+  including on cyclic graphs and graphs with shared descendants.
 
 - **Tested — growth at the operation or compiled execution level.** Use
   deterministic operation counts where the path exposes them. Otherwise use

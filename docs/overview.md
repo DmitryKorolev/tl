@@ -46,6 +46,7 @@ carried assumption (the Trusted section below) — never a vibe.
 | Slug disjointness and resolution | `Slug.ne_displayId` states that a valid slug differs from every rendered issue ID. `resolveToken_uniqueSlug` states that lookup returns the unique present issue holding a valid slug. Older logs can contain arbitrary slug strings and merges can introduce duplicate slugs. | 0007 |
 | Cycle diagnostic correctness | `cycles s kind` = one **node-set** witness per cyclic SCC of that kind (the SCC's members, sorted — *not* a single simple-cycle path), proved exactly one witness per SCC (`sccWitnesses_same_witness_iff`); `cycles s` also reports readiness-deadlock `≺`-cycles (mixed blocks+parent) so a stuck live set is never undiagnosed (exactly the cyclic SCCs + `≺`-cycles; polynomial, total) | 0003, 0004 |
 | Epic rollup | unless manually cancelled, `effectiveStatus e = done ↔ all children closed`; cancel takes precedence; total incl. parent-cycles — a cycle-trapped epic falls back *conservatively* to not-done (`Open`, never its stored status / merge-injected `Done`; `effStatusAux_epic_zero_ne_done`), matching ADR-0003 | 0003 |
+| Batched rollup work | Counting a memo miss for one issue or consumption of one child-list position preserves the production memo. Each selected event occurs at most once across all roots in a query (`effStatusAllCount_result`, `effStatusAllCount_le_one`). | 0003, 0023 |
 | Invariant preservation | one `apply` preserves valid-status; inherited by every `Op` (endpoint-existence & acyclicity deliberately not invariants — tolerated at read time) | 0004 |
 | Close-monotonicity | a `close` op only unblocks: `ready (close s i) ⊇ ready s \ {i}` | 0004 |
 | Ready ordering is total | rank ends in the unique `id` ⇒ the `ready` order is unique and deterministic given the same state and `now` (a stable ranked queue to choose from; no atomic take-the-top); the critical-path-weight key is a total function on cyclic graphs | 0004 |
@@ -223,7 +224,9 @@ deletion.
   `effStatusAll_find`, and total agreement `effStatusWith_eq` / `effClosedWith_eq`
   / `isReadyWith_eq` — every spec theorem transfers to the shipped path with no
   re-proof. `rollupVisit_find_hit` proves that a hit returns the original
-  memo and cached value. A compiled scaling test over nested diamonds checks
+  memo and cached value. `Tl/Kernel/RollupWork.lean` bounds evaluations on misses
+  and visits to child-list positions across the entire fold. Memo probes and
+  active-path membership checks may repeat. A compiled scaling test over nested diamonds checks
   repeated descent on memo misses. Decode-side canonicality:
   `AssocList.sorted_of_ascending`/`ascending_of_sorted` (`Tl/Crdt/Map.lean`).
 - **The fast-queue refinement bridge** (`Tl/Kernel/ReadyFast.lean`). The shipped
@@ -667,15 +670,6 @@ adjacency entries they supply. The compiled implementation and amortized hash
 and allocation costs have the separate performance evidence described above.
 `reachBFSgoWithTrace_result` proves that recording preserves the production
 result.
-
-**Batched rollup work (open proof obligation, ADR-0023).** For one complete
-`effStatusAllH` query we currently assume that each issue is evaluated on a
-memo miss at most once and its child list is traversed at most once. Memo
-lookups can repeat when several parents share a child. The bound relies on
-threading the completed memo through siblings and roots and checking the
-active path on cycles. The nested-diamond benchmark detects repeated descent
-on its fixture. Discharging the assumption requires a work bound over the
-production traversal for every input state.
 
 The trust boundary and threat model (who may read/write, and the threats
 accepted or carried) are recorded in ADR-0014. Its tier-3 carried

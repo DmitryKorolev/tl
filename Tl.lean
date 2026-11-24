@@ -20,6 +20,7 @@ import Tl.Kernel.Rollup
 import Tl.Kernel.RollupSpec
 import Tl.Kernel.RollupSat
 import Tl.Kernel.RollupFast
+import Tl.Kernel.RollupWork
 import Tl.Kernel.Ready
 import Tl.Kernel.ReadyFast
 import Tl.Kernel.Why
