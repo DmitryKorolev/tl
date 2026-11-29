@@ -18,6 +18,7 @@ import Tl.Format.Codec
 import Tl.Format.Fields
 import Tl.Format.Time
 import Tl.Hash.Sha256
+import Std.Data.HashSet.Lemmas
 
 namespace Tl.Import
 
@@ -170,6 +171,15 @@ private def packHlc (physMs logical : Nat) : Nat := physMs * 2 ^ 16 + logical
 
 /-! ### Parsing one record -/
 
+private def claimHlc (ms : Nat) := packHlc ms 1
+private def closeHlc (ms : Nat) := packHlc ms 2
+
+/-- The close wins even when the clamped physical times coincide. -/
+theorem claimHlc_lt_closeHlc {claimMs closeMs : Nat} (ordered : claimMs ≤ closeMs) :
+    claimHlc claimMs < closeHlc closeMs :=
+  Nat.lt_of_le_of_lt (Nat.add_le_add_right (Nat.mul_le_mul_right _ ordered) 1)
+    (Nat.lt_succ_self _)
+
 private def malformed (msg : String) : Tl.Error := .mk' .malformedLine msg
 
 private def knownKeys : List String :=
@@ -253,7 +263,7 @@ def parseRecord (line : String) : Except Tl.Error (ImportRecord × List String) 
     | some (Json.str "cancelled") => pure Status.Cancelled
     | some (Json.str other) => throw (malformed s!"import record {sid}: unknown status '{other}' — use open | in_progress | done | cancelled")
     | some _ => throw (malformed s!"import record {sid}: \"status\" must be a string")
-  -- priority: clamp 0–4 with a disclosure (ADR-0002)
+  -- priority: accept natural numbers and clamp above 4 with a disclosure (ADR-0002)
   let priority : Fin 5 ← match (j.getObjVal? "priority").toOption with
     | none | some Json.null => pure ⟨2, by decide⟩
     | some (Json.num _) =>
@@ -372,15 +382,65 @@ theorem seedMetadata_lookup_reserved (tag : SourceTag) (r : ImportRecord) (key v
   · exact (List.mergeSort_perm _ _).mem_iff.mpr
       (List.mem_append_left _ keyMem)
 
+private def missingDuplicate (present : Std.HashSet String) (r : ImportRecord) :=
+  r.duplicateOf.filter (fun id => !present.contains id)
+
+/-- Keep a raw metadata key unless a structured duplicate field claims that
+    key and names an absent record. In that case suppress both values. -/
+def resolvedSeedMetadata (tag : SourceTag) (r : ImportRecord) (present : Std.HashSet String) :=
+  let pairs := seedMetadata tag r
+  if (missingDuplicate present r).isSome then pairs.filter (fun p => p.1 != "duplicate-of")
+  else pairs
+
+theorem missing_duplicate_target_omitted (tag : SourceTag) (r : ImportRecord)
+    (present : Std.HashSet String) (target : String) (field : r.duplicateOf = some target)
+    (missing : present.contains target = false) :
+    (resolvedSeedMetadata tag r present).lookup "duplicate-of" = none := by
+  simp only [resolvedSeedMetadata, missingDuplicate, field, Option.filter, missing,
+    Bool.not_false, Option.isSome_some, ite_true]
+  apply List.lookup_eq_none_iff.mpr
+  intro pair h
+  rw [bne_comm]
+  exact (List.mem_filter.mp h).2
+
+private def distinctLoop (seen : Std.HashSet String) (acc : List String) : List String → List String
+  | [] => acc.reverse
+  | value :: rest =>
+    if seen.contains value then distinctLoop seen acc rest
+    else distinctLoop (seen.insert value) (value :: acc) rest
+
+private theorem distinctLoop_nodup (values : List String) (seen : Std.HashSet String)
+    (acc : List String) (unique : acc.Nodup) (included : ∀ x ∈ acc, x ∈ seen) :
+    (distinctLoop seen acc values).Nodup := by
+  induction values generalizing acc seen with
+  | nil => exact List.pairwise_reverse.mpr (unique.imp fun h => Ne.symm h)
+  | cons value rest ih =>
+    unfold distinctLoop
+    split
+    · exact ih _ _ unique included
+    · rename_i fresh
+      apply ih
+      · exact List.nodup_cons.mpr ⟨fun h => fresh (included value h), unique⟩
+      · intro x hx
+        rcases List.mem_cons.mp hx with eq | tail
+        · subst x; exact Std.HashSet.mem_insert_self
+        · exact Std.HashSet.mem_insert.mpr (Or.inr (included x tail))
+
+/-- Preserve input order while emitting one operation per distinct field value. -/
+def distinctValues (values : List String) := distinctLoop {} [] values
+
+theorem distinctValues_nodup (values : List String) : (distinctValues values).Nodup :=
+  distinctLoop_nodup values _ [] List.nodup_nil (fun _ h => False.elim (List.not_mem_nil h))
+
 /-- Build the seed op-log for parsed records (ADR-0005 §seed op-log). Records are
-    ordered by source id (the stable ordinal for fallback timestamps); ids,
+    ordered by source file and then source id (the stable ordinal for fallback timestamps); ids,
     replica, nonces, and timestamps are all deterministic, so re-import is
     byte-stable. A blockedBy/parent/related endpoint absent from the import is
     skipped and disclosed. -/
 def buildSeed (opts : ImportOptions) (records : List (String × ImportRecord))
     (parseDisc : List String) : ImportResult :=
   let tag := opts.sourceTag
-  -- stable order: by source id (deterministic ordinal for fallback times)
+  -- stable order: by source file, then source id (deterministic ordinal for fallback times)
   let ordered := records.mergeSort (fun a b =>
     decide (a.1 < b.1 || (a.1 == b.1 && a.2.sourceId ≤ b.2.sourceId)))
   -- source fingerprint over the sorted (id, record-hash) manifest
@@ -429,7 +489,7 @@ def buildSeed (opts : ImportOptions) (records : List (String × ImportRecord))
         deferUntil := r.deferUntil.map some }
     let createOp := parsedLine (.create id createWrites) (stamp "create" (packHlc createMs 0)) actor
     -- meta: source ref + import marker + explicit/unknown meta + duplicate-of
-    let metaPairs := seedMetadata tag r
+    let metaPairs := resolvedSeedMetadata tag r present
     let metaOps := metaPairs.map (fun (k, v) =>
       parsedLine (.metaSet id k v) (stamp s!"meta:{k}" (packHlc createMs 0)) actor)
     -- disclose the assignee edge cases rather than silently dropping/inventing one
@@ -441,12 +501,12 @@ def buildSeed (opts : ImportOptions) (records : List (String × ImportRecord))
         lifeDisc := [s!"import record {r.sourceId}: in_progress with no assignee — recorded the source tag '{tag}' as the assignee"]
     | _ => pure ()
     let claimOps := if wantsClaim then
-        [parsedLine (.claim id (r.assignee.getD tag)) (stamp "claim" (packHlc claimMs 1)) actor]
+        [parsedLine (.claim id (r.assignee.getD tag)) (stamp "claim" (claimHlc claimMs)) actor]
       else []
     let closeOps := match r.closeRes, r.status with
-      | some res, _ => [parsedLine (.close id res) (stamp "close" (packHlc closeMs 2)) actor]
-      | none, .Done => [parsedLine (.close id .Done) (stamp "close" (packHlc closeMs 2)) actor]
-      | none, .Cancelled => [parsedLine (.close id .Cancelled) (stamp "close" (packHlc closeMs 2)) actor]
+      | some res, _ => [parsedLine (.close id res) (stamp "close" (closeHlc closeMs)) actor]
+      | none, .Done => [parsedLine (.close id .Done) (stamp "close" (closeHlc closeMs)) actor]
+      | none, .Cancelled => [parsedLine (.close id .Cancelled) (stamp "close" (closeHlc closeMs)) actor]
       | none, _ => []
     -- What became of each *supplied* lifecycle instant. Three outcomes, and only
     -- the first is silent: a read surfaces it unchanged; the causality clamp
@@ -517,13 +577,18 @@ holds; supply createdAt ≤ claimedAt ≤ closedAt to keep the source instant"]
         [parsedLine (.noteAdd id (mintNoteId nst) txt) nst actor]
       | none => []
     -- labels
-    let labelOps := r.labels.map (fun l =>
+    let labelOps := (distinctValues r.labels).map (fun l =>
       parsedLine (.labelAdd id l) (stamp s!"label:{l}" (packHlc createMs 0)) actor)
     -- edges: only when the endpoint is present in the import
     let edgeOf (role : String) (e : Edge) := parsedLine (.depAdd e) (stamp role (packHlc createMs 0)) actor
     let mut edgeOps : List String := []
-    let mut edgeDisc : List String := []
-    for b in r.blockedBy do
+    let mut edgeDisc := (missingDuplicate present r).toList.map fun d =>
+      s!"import record {r.sourceId}: duplicateOf '{d}' is not in the import — target skipped"
+    if r.duplicateOf.isSome && r.closeRes != some .Duplicate then
+      edgeDisc := edgeDisc ++ [s!"import record {r.sourceId}: duplicateOf supplied without duplicate closeResolution — check the source lifecycle"]
+    if r.closeRes == some .Duplicate && r.duplicateOf.isNone then
+      edgeDisc := edgeDisc ++ [s!"import record {r.sourceId}: duplicate closeResolution without duplicateOf — supply the target source id to link the duplicate"]
+    for b in distinctValues r.blockedBy do
       if present.contains b then edgeOps := edgeOps ++ [edgeOf s!"blocks:{b}" (idOf b, id, EdgeKind.Blocks)]
       else edgeDisc := edgeDisc ++ [s!"import record {r.sourceId}: blockedBy '{b}' is not in the import — edge skipped"]
     match r.parent with
@@ -531,7 +596,7 @@ holds; supply createdAt ≤ claimedAt ≤ closedAt to keep the source instant"]
       if present.contains p then edgeOps := edgeOps ++ [edgeOf s!"parent:{p}" (idOf p, id, EdgeKind.Parent)]
       else edgeDisc := edgeDisc ++ [s!"import record {r.sourceId}: parent '{p}' is not in the import — edge skipped"]
     | none => pure ()
-    for rel in r.related do
+    for rel in distinctValues r.related do
       if present.contains rel then
         let a := idOf rel
         let e : Edge := if decide (id ≤ a) then (id, a, EdgeKind.Related) else (a, id, EdgeKind.Related)

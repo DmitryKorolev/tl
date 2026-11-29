@@ -12,14 +12,14 @@ open Tl.Format
 /-- Quarantine records have no task operation or LWW stamp. Zeroes fill the
     ordering fields of the common wire envelope. -/
 def quarantineRecord (replica : String) (raw : ByteArray) (actor : Option String) : Record :=
-  { v := 3, op := "quarantine", replica, actor, hlc := "0000000000000000",
+  { v := quarantineVersion, op := "quarantine", replica, actor, hlc := "0000000000000000",
     nonce := "00000000000000000000000000",
     fields := [("bytes", Json.arr (raw.data.map fun b => Lean.toJson b.toNat))] }
 
 /-- Accept exact, bounded byte values. LF cannot belong to a framed line. -/
 def quarantineTarget? (replica : String) (raw : ByteArray) : Option (Array UInt8) := do
   let r ← (Record.parse (← String.fromUTF8? raw)).toOption
-  guard (r.v == 3 && r.op == "quarantine" && r.replica == replica &&
+  guard (r.v == quarantineVersion && r.op == "quarantine" && r.replica == replica &&
     r.hlc == "0000000000000000" && r.nonce == "00000000000000000000000000")
   let target ← r.fields.lookup "bytes"
   let values ← target.getArr?.toOption

@@ -105,9 +105,8 @@ private def enrich (rid : String) (n : Nat) (e : Tl.Error) : Tl.Error :=
     message := s!"segment {rid}.jsonl line {n}: {e.message}"
     context := e.context ++ [("segment", .str rid), ("line", .num ⟨n, 0⟩)] }
 
-/-- One segment's decode result. A named structure (not a tuple), since it is
-    consumed by `materialize` and by `transact`'s own-segment `maxHlc` probe
-    (ADR-0015 §1) — 5+ components across 2+ callers (AGENTS.md). -/
+/-- Kept operations, diagnostics and clock evidence from one segment. Assembly
+    carries the local maximum into the snapshot used by writers. -/
 structure SegmentDecode where
   /-- The kept ops, each with its 1-based line number — the fold cache
       (ADR-0022) keys fold membership on `(segment, line)`; plain materialize

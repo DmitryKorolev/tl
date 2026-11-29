@@ -24,6 +24,9 @@ namespace Tl.Format
     `v: 1` (`WireOp.recordVersion`). -/
 def supportedVersion : Nat := 3
 
+/-- Wire version assigned to the quarantine marker. -/
+def quarantineVersion : Nat := 3
+
 /-- Fail closed on a version this binary cannot fold (ADR-0008). -/
 def checkVersion (v : Nat) : Except Tl.Error Unit :=
   if v = 0 then

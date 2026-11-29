@@ -31,7 +31,9 @@ carried assumption (the Trusted section below) — never a vibe.
 
 | Claim | Statement (shape) | ADR |
 |---|---|---|
-| Import metadata | Looking up a reserved source reference, source tag, or structured duplicate target in the generated seed metadata returns the reserved value for every explicit source metadata map. | 0005 |
+| Import metadata | Looking up a reserved source reference, source tag, or resolved structured duplicate target in the generated seed metadata returns the reserved value for every explicit source metadata map. | 0005 |
+| Import seed | A missing structured duplicate target leaves no duplicate metadata key. The lists used to emit labels and edges contain no repeated values. When the claim physical time is at most the close physical time, the packed claim timestamp is strictly earlier. | 0005 |
+| Indexed CLI projections | For a view built from a loaded snapshot, effective status, blocked and deferred agree with the reference projections for every ID. Canonical parent agrees for every present child. | 0024 |
 | Import hash inputs | The first colon separates a validated source tag from any source ID or replica fingerprint. In the nonce input the fixed-width target disambiguates records, conditional on distinct records receiving distinct issue IDs. | 0005, 0007 |
 | CRDT convergence | the state join (issues/edges/labels OR-Sets, scalar LWW-registers, and the per-key-LWW `meta` map) is commutative, associative, idempotent ⇒ replicas with the same op-set materialize identical state | 0002, 0004 |
 | Fold order/dup-insensitivity | `fold (π ops) = fold ops`; `fold (ops ++ ops) = fold ops` (the git-concat requirement) | 0001, 0004 |

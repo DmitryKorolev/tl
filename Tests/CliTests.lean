@@ -197,7 +197,7 @@ def cliBasicTests : IO (List Outcome) := do
   o := o ++
     [(match initRes with
       | .ok out => check "init suggests the discovery pointer in its notes"
-          (out.notes.any (fun n => (n.splitOn "discoverable").length > 1))
+          (out.notes.contains discoveryPointer && out.notes.any (·.contains "AGENTS.md"))
           (String.intercalate "|" out.notes)
       | .error e => { name := "init suggests the discovery pointer", passed := false, msg := e.message }),
      check "init wrote the .tl/README.md primer"
@@ -907,6 +907,16 @@ def cliBinaryTests : IO (List Outcome) := do
   let bTl := (repoB / ".tl").toString
   let _ ← spawn ["init", "--dir", bTl] [("TL_ACTOR", none)] (some repoA)
   let _ ← spawn ["create", "task", "--dir", bTl] [("TL_ACTOR", none)] (some repoA)
+  let emptyEnv ← spawn ["create", "empty-env-probe", "--dir", bTl, "--json"]
+    [("TL_ACTOR", some "")] (some repoA)
+  let emptyFlag ← spawn ["create", "empty-flag-probe", "--actor", "", "--dir", bTl, "--json"]
+    [("TL_ACTOR", some "valid")] (some repoA)
+  let rejected (answer : IO.Process.Output) (source : String) :=
+    let error := (Json.parse answer.stdout).toOption.bind (jGet · "error")
+    answer.exitCode == 2 && error.any (fun e => jStr e "code" == some "usage" &&
+      (jStr e "message").any (·.contains (source ++ " is empty")))
+  o := o ++ [check "empty TL_ACTOR refuses create even with a Git identity" (rejected emptyEnv "TL_ACTOR"),
+    check "empty --actor refuses create even with an environment identity" (rejected emptyFlag "--actor")]
   let logged ← spawn ["log", "--dir", bTl, "--json"] [("TL_ACTOR", none)] (some repoA)
   o := o ++ [
     check "actor reads the --dir target repo's user.email (git -C), not the cwd repo's"
@@ -1352,7 +1362,8 @@ private def gitEnvMatrixRows (exe : System.FilePath) : IO (List Outcome) := do
   let _ ← spawn ["init"] [] (some mv)
   let mvHome := tmp / "mv-home"
   IO.FS.createDirAll mvHome
-  IO.FS.writeFile (mvHome / ".gitconfig")
+  IO.FS.writeFile (mvHome / ".gitconfig") "[include]\n path = destinations\n"
+  IO.FS.writeFile (mvHome / "destinations")
     ("[remote \"origin\"]\n\tpushurl = " ++ mvDecoy.toString ++ "\n")
   let s18 ← spawn ["doctor", "--json"] [("HOME", some mvHome.toString)] (some mv)
   o := o ++
@@ -5932,11 +5943,12 @@ def cliReadyFacetTests : IO (List Outcome) := do
         (out.human.contains "filtered by assignee (empty after sanitization)") out.human)
     | .error e => pure { name := "sanitizer-empty assignee placeholder", passed := false, msg := e.message })]
   let emptyActorId ← mkIssue dirS "empty actor"
-  let _ ← run' ["claim", "tl-" ++ emptyActorId, "--actor", "", "--dir", dirS]
-  o := o ++ [← expectData "an empty actor accepted by claim remains exact-match filterable"
-    ["list", "--assignee", "", "--flat", "--dir", dirS, "--json"]
-    (fun j => jNat j "count" == some 1
-      && (jArr j "items").any (fun r => jStr r "id" == some ("tl-" ++ emptyActorId)))]
+  o := o ++ [← expectErr "claim refuses an explicitly empty actor before writing"
+    ["claim", "tl-" ++ emptyActorId, "--actor", "", "--dir", dirS] .usage
+    (fun e => e.message.contains "--actor is empty"),
+    ← expectData "the refused claim leaves the issue open and unassigned"
+    ["show", "tl-" ++ emptyActorId, "--dir", dirS]
+    (fun j => jStr j "status" == some "open" && (jStr j "assignee").isNone)]
   let oversizedActor := String.ofList (List.replicate 2048 'a')
   let oversizedId ← mkIssue dirS "oversized actor"
   let boundedCurrent := fun (j : Json) =>
@@ -6049,7 +6061,8 @@ private def cliTextBoundaryTests : IO (List Outcome) := do
       if positional && !blank then result.isOk else isUsage result
     let writes := createOK && (if blank then isUsage update else update.isOk) &&
       [label, note, key].all requirePositional &&
-      (if positional then value.isOk else isUsage value) && claim.isOk
+      (if positional then value.isOk else isUsage value) &&
+      (if raw.isEmpty then isUsage claim else claim.isOk)
     let readOK := match shown, listed, notes with
       | .ok issue, .ok rows, .ok journal =>
         let expectedPositional := positional && !blank
@@ -6059,13 +6072,13 @@ private def cliTextBoundaryTests : IO (List Outcome) := do
         let entries := jArr journal.data "notes"
         jStr issue.data "id" == some id && jStr issue.data "title" == some title &&
           jStr issue.data "description" == some (sanitizeMulti raw) &&
-          jStr issue.data "assignee" == some single &&
+          jStr issue.data "assignee" == (if raw.isEmpty then none else some single) &&
           labels == (if expectedPositional then [single] else []) &&
           (metadata.bind (jStr · raw)) == (if expectedPositional then some "key-value" else none) &&
           (metadata.bind (jStr · "data-value")) == (if positional then some single else none) &&
           (if expectedPositional then (entries.map (jStr · "text")) == [some (sanitizeMulti raw)]
             else entries.isEmpty) &&
-          (jArr rows.data "items").any (fun row => jStr row "id" == some id)
+          ((jArr rows.data "items").any (fun row => jStr row "id" == some id)) == !raw.isEmpty
       | _, _, _ => false
     outcomes := outcomes ++ [
       check s!"free-text {name}: writes follow field and option grammar" writes,
@@ -7326,6 +7339,38 @@ private def cliReviewRegressionTests : IO (List Outcome) := do
         (installed.isOk && jSub data "meta" "duplicate-of" == some expected &&
           jSub data "meta" "import:source" == some "import" &&
           jSub data "meta" "ext:import" == some source) data.compress
+    let importEdgeFile := root / "import-edges.jsonl"
+    IO.FS.writeFile importEdgeFile (String.intercalate "\n" [
+      "{\"id\":\"A\",\"title\":\"target\"}",
+      "{\"id\":\"B\",\"title\":\"duplicate\",\"status\":\"cancelled\",\"assignee\":\"alice\",\"closeResolution\":\"duplicate\",\"duplicateOf\":\"missing\",\"labels\":[\"x\",\"x\"],\"blockedBy\":[\"A\",\"A\"],\"related\":[\"A\",\"A\"]}",
+      "{\"id\":\"C\",\"title\":\"unlinked duplicate\",\"status\":\"cancelled\",\"closeResolution\":\"duplicate\"}"])
+    let edgeDir := root / "edge-state"
+    let edgeImport ← run' ["import", importEdgeFile.toString, "--dir", edgeDir.toString]
+    let edgeId := Tl.Import.importIssueId Tl.Import.SourceTag.defaultTag "B"
+    let edgeShow ← run' ["show", "tl-" ++ edgeId, "--dir", edgeDir.toString]
+    let edgeData := (edgeShow.toOption.map (·.data)).getD .null
+    let files ← (edgeDir / "log").readDir
+    let mut ops := []
+    for entry in files do
+      let lines := (← IO.FS.readFile entry.path).splitOn "\n"
+      ops := ops ++ lines.filterMap (fun line => (Tl.Format.decodeLine line).toOption)
+    let claim := ops.find? fun op => match op.op with | .claim .. => true | _ => false
+    let close := ops.find? fun op => match op.op with | .close id _ => id == edgeId | _ => false
+    let lifecycleOrder := (claim.bind fun c => close.map fun z => decide (c.stamp.hlc < z.stamp.hlc)).getD false
+    let refusedDir := root / "preexisting-ref" / ".tl"
+    let repo := refusedDir.parent.getD root
+    IO.FS.createDirAll repo
+    let git (args : Array String) : IO Unit := do
+      let out ← IO.Process.output {cmd := "git", args := #["-C", repo.toString] ++ args}
+      unless out.exitCode == 0 do throw (IO.userError out.stderr)
+    git #["init", "-q"]
+    git #["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+      "commit", "-qm", "fixture", "--allow-empty"]
+    git #["update-ref", "refs/tl/log", "HEAD"]
+    let refusedImport ← run' ["import", file.toString, "--dir", refusedDir.toString]
+    let leftState ← refusedDir.pathExists
+    let listOne ← run' ["list", "--dir", dirs.toString]
+    let listAllOne ← run' ["list", "--all", "--dir", dirs.toString]
     let conflict ← checkMeta "conflict" ("tl-" ++ target)
     let agreement ← checkMeta "agreement" ("tl-" ++ target)
     let raw ← checkMeta "raw" "literal"
@@ -7350,6 +7395,23 @@ private def cliReviewRegressionTests : IO (List Outcome) := do
     let hasCode {α : Type} (res : Except Tl.Error α) (code : Tl.ErrorCode) : Bool :=
       match res with | .error err => err.code == code | .ok _ => false
     return [beforeDst, afterDst, conflict, agreement, raw,
+      check "a refused import leaves a fresh state directory absent"
+        (hasCode refusedImport .forceRequired && !leftState),
+      check "both list footers use singular for one issue"
+        (listOne.toOption.any (fun out => out.human.contains "1 open issue (" ) &&
+         listAllOne.toOption.any (fun out => out.human.contains "Total: 1 issue (")),
+      check "missing structured duplicate link is skipped and disclosed"
+        ((jSub edgeData "meta" "duplicate-of").isNone && edgeImport.toOption.any
+          (fun out => out.notes.any (·.contains "duplicateOf 'missing'"))),
+      check "a closed imported issue retains its assignee and closes strictly after its claim"
+        (jStr edgeData "status" == some "cancelled" && jStr edgeData "assignee" == some "alice" && lifecycleOrder),
+      check "repeated labels and edges produce distinct seed stamps"
+        (ops.length > 0 && (ops.map (·.stamp)).eraseDups.length == ops.length),
+      check "a duplicate resolution without a target imports and discloses the missing field"
+        (edgeImport.toOption.any fun out => (jArr out.data "disclosures").any
+          (fun note => note.getStr?.toOption.any (·.contains "record C: duplicate closeResolution without duplicateOf"))),
+      check "inconsistent structured duplicate lifecycle is disclosed"
+        (installed.toOption.any fun out => out.notes.any (·.contains "without duplicate closeResolution")),
       check "import accepts exactly the remaining byte budget" (exactRead.toOption.any (·.length == 1)),
       check "import rejects growth after the inventory" (hasCode grow .forceRequired),
       check "import refuses a symbolic link" (hasCode linked .unsafePath),

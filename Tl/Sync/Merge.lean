@@ -112,15 +112,7 @@ private def dedupAdjacent : List ByteArray → List ByteArray
   | [] => []
   | x :: xs => dedupAdjacentGo x xs
 
-private local instance : LawfulBEq ByteArray where
-  rfl := by
-    intro a
-    change (a.data == a.data) = true
-    exact beq_self_eq_true a.data
-  eq_of_beq := by
-    intro a b h
-    change (a.data == b.data) = true at h
-    exact ByteArray.ext (eq_of_beq h)
+attribute [local instance] Tl.Store.byteArrayLawfulBEq
 
 private theorem dedupAdjacentGo_mem (x : ByteArray) (xs : List ByteArray) (line : ByteArray) :
     line ∈ dedupAdjacentGo x xs ↔ line ∈ x :: xs := by

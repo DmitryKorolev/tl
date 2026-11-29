@@ -7,7 +7,7 @@ the injected `now`, and this working copy's replica when known. The issue
 object is built here once — scalars by their field-table names, the derived
 projections (`effectiveStatus`, `isEpic`/`ready`/`blocked`/`deferred`), the
 fold-time provenance timestamps (`createdAt` = the create op's HLC;
-`updatedAt` = max over the issue's own scalar writes; `closedAt` absent once
+`updatedAt` = max over the issue's scalar writes and note additions; `closedAt` absent once
 reopened; `claimedAt` = the latest claim later than any close/reopen), the
 `dependencies` edge array with the canonical `parent`, and the `provenance`
 trust block. Omit-empty throughout (ADR-0020), with `provenance.createdBy`
@@ -358,7 +358,7 @@ Routed through by `issueRow`/`issueObj`/`issueLine`, `Render`'s
 def View.issueData (v : View) (i : IssueId) : IssueData := (v.idx.dataH[i]?).getD IssueData.empty
 
 /-- The `ofLoaded` bridge for the field the *facet predicates* read. `labelFacet`
-    and `assigneeFacet` (`Tl/Cli/Commands.lean`) test `v.issueData i`, i.e. the
+    and `assigneeFacet` (`Tl/Cli/Commands/Lists.lean`) test `v.issueData i`, i.e. the
     index copy `v.idx.dataH`; this is what ties that copy to the state it claims
     to summarize, so their `pred` characterizations are statements about the
     view's own state and not about an index built from some other one. -/
@@ -400,6 +400,13 @@ def EffectiveStatus.wire (status : EffectiveStatus) : String := statusWire statu
 def View.effStatus (v : View) (i : IssueId) : EffectiveStatus :=
   ⟨(v.idx.rollupH[i]?).getD (v.state.effectiveStatus i)⟩
 
+theorem View.effStatus_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
+    (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId) :
+    ((View.ofLoaded dirs loaded now replica note).effStatus i).value = loaded.state.effectiveStatus i := by
+  change ((hashAssoc loaded.state.effStatusAll.toList)[i]?).getD _ = _
+  rw [getElem?_hashAssoc_amap]
+  exact State.effStatusWith_eq loaded.state i
+
 def View.effClosed (v : View) (i : IssueId) : Bool := (v.effStatus i).value.closed
 /-- `provOf v.prov i` via the provenance hash. -/
 def View.provFor (v : View) (i : IssueId) : Prov := (v.idx.provH[i]?).getD {}
@@ -422,15 +429,21 @@ def View.parents (v : View) (i : IssueId) : List IssueId := (v.idx.pbc[i]?.getD 
 /-- `isReady`/`isReadyFast` via the hash/bucket views (`isReadyFastH_eq`). -/
 def View.ready (v : View) (i : IssueId) : Bool :=
   State.isReadyFastH v.idx.presentH v.idx.rollupH v.idx.dataH v.idx.btgt v.idx.pbk v.state v.now i
+/-- Both projections share the status rule. Look up blockers only for open issues. -/
+@[inline] private def blockedUsing (data : IssueData) (blockers : IssueId → List IssueId)
+    (discharged : IssueId → Bool) (i : IssueId) : Bool :=
+  data.statusOf == .Open && (blockers i).any (fun b => !discharged b)
+
+private def deferredAt (data : IssueData) (now : Nat) : Bool :=
+  data.statusOf == .Open && match data.deferUntilOf with | some t => now < t | none => false
+
 /-- `blockedOf v.rollup v.edges s i` — open with an undischarged blocker, every
     read hashed (`blockerDischargedH_eq`; `.any` is order-independent). -/
 def View.blocked (v : View) (i : IssueId) : Bool :=
-  (v.issueData i).statusOf == .Open
-    && (v.blockers i).any (fun b => !State.blockerDischargedH v.idx.presentH v.idx.rollupH v.state b)
+  blockedUsing (v.issueData i) v.blockers (State.blockerDischargedH v.idx.presentH v.idx.rollupH v.state) i
 /-- `deferredOf s v.now i` — open with a future `deferUntil`, status/defer hashed. -/
 def View.deferred (v : View) (i : IssueId) : Bool :=
-  (v.issueData i).statusOf == .Open
-    && match (v.issueData i).deferUntilOf with | some t => v.now < t | none => false
+  deferredAt (v.issueData i) v.now
 /-- `duplicateOf s i` via the data hash — the stored `duplicate-of` target. -/
 def View.duplicateOf (v : View) (i : IssueId) : Option IssueId :=
   match ((v.issueData i).metadata.find "duplicate-of").bind (·.value) with
@@ -467,14 +480,29 @@ def Prov.claimedAt (pr : Prov) : Option Nat := do
 /-! ## Derived booleans (vision §states) -/
 
 def blockedOf (m : AMap IssueId Status) (edges : List Edge) (s : State) (i : IssueId) : Bool :=
-  (s.issueData i).statusOf == .Open
-    && (State.blockersOfE edges i).any (fun b => !State.blockerDischargedWith m s b)
+  blockedUsing (s.issueData i) (State.blockersOfE edges) (State.blockerDischargedWith m s) i
 
 def deferredOf (s : State) (now : Nat) (i : IssueId) : Bool :=
-  (s.issueData i).statusOf == .Open
-    && match (s.issueData i).deferUntilOf with
-       | some t => now < t
-       | none => false
+  deferredAt (s.issueData i) now
+
+theorem View.deferred_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
+    (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId) :
+    (View.ofLoaded dirs loaded now replica note).deferred i = deferredOf loaded.state now i := by
+  unfold View.deferred deferredOf
+  rw [View.issueData_ofLoaded]
+  rfl
+
+theorem View.blocked_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
+    (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId) :
+    (View.ofLoaded dirs loaded now replica note).blocked i =
+      blockedOf loaded.state.effStatusAll loaded.state.presentEdges loaded.state i := by
+  unfold View.blocked blockedOf blockedUsing
+  rw [View.issueData_ofLoaded]
+  change (_ && (((State.blocksByTarget loaded.state.presentEdges)[i]?).getD []).reverse.any
+    (fun b => !State.blockerDischargedH (hashSetOf loaded.state.presentIssues)
+      (hashAssoc loaded.state.effStatusAll.toList) loaded.state b)) = _
+  simp only [State.blocksByTarget_eq, State.blockerDischargedH_eq]
+  rfl
 
 /-! ## Edges, canonical parent, labels, meta
 
@@ -568,6 +596,15 @@ theorem canonicalParentE_eq (v : View) (i : IssueId) (hi : v.state.hasIssue i)
   congr 1
   funext p
   exact View.maxTag_eq v (p, i, EdgeKind.Parent) hadds hrem
+
+theorem canonicalParentE_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
+    (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId)
+    (present : loaded.state.hasIssue i) :
+    canonicalParentE (View.ofLoaded dirs loaded now replica note) i = loaded.state.canonicalParent i := by
+  apply canonicalParentE_eq (View.ofLoaded dirs loaded now replica note) i present _ rfl rfl
+  change bucketBy ((State.parentEdgesFast loaded.state).map _) = _
+  rw [State.parentEdgesFast_eq]
+  rfl
 
 def dependenciesJson (edges : List Edge) (i : IssueId) : Json :=
   let rows := edges.filter (fun (f, t, _) => f == i || t == i)

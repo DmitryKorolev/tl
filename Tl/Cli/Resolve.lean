@@ -86,14 +86,7 @@ theorem resolveToken_uniqueSlug (s : State) (slug : Slug) (i : IssueId)
       exact List.mem_filter.mpr ⟨present, beq_iff_eq.mpr owns⟩
   simp only [resolveToken, slug.bare, Bool.false_eq_true, ↓reduceIte, slug.canonical, filtered]
 
-/-- The ADR-0013 actor chain. `repoDir` (the `--dir` override, when given) is where
-    the git-config read runs via `git -C` — so under `--dir repoB` the actor comes
-    from repoB's `user.email`, not the process cwd's repo. -/
-def resolveActor (flag : Option String) (repoDir : Option String := none) : IO String := do
-  if let some a := flag then
-    if a != "me" then return a
-  if let some a := ← IO.getEnv "TL_ACTOR" then
-    if !a.isEmpty then return a
+private def fallbackActor (repoDir : Option String) : IO String := do
   -- read user.email from the target repo (`git -C <repoDir>` walks up to its repo
   -- root), not the process cwd — so `--dir repoB` records repoB's identity. Bound
   -- the read: a hung credential/exec helper (a config `include` firing one) or an
@@ -114,5 +107,20 @@ def resolveActor (flag : Option String) (repoDir : Option String := none) : IO S
       let h := s.trimAscii.toString
       unless h.isEmpty do hostname := h
   return s!"{user}@{hostname}"
+
+private def explicitActor (source value : String) : TlM String := do
+  if value.isEmpty then
+    throw (.mk' .usage s!"{source} is empty — supply a nonempty actor name or omit the override to use the default identity")
+  return value
+
+/-- The ADR-0013 actor chain. `repoDir` (the `--dir` override, when given) is where
+    the git-config read runs via `git -C` — so under `--dir repoB` the actor comes
+    from repoB's `user.email`, not the process cwd's repo. -/
+def resolveActor (flag : Option String) (repoDir : Option String := none) : TlM String := do
+  if let some actor := flag then
+    if actor != "me" then return ← explicitActor "--actor" actor
+  let env ← liftSys (fun e => .mk' .internal s!"cannot read TL_ACTOR: {e} — check the process environment and retry") (IO.getEnv "TL_ACTOR")
+  if let some actor := env then return ← explicitActor "TL_ACTOR" actor
+  liftSys (fun e => .mk' .internal s!"cannot resolve the default identity: {e} — supply --actor and retry") (fallbackActor repoDir)
 
 end Tl.Cli

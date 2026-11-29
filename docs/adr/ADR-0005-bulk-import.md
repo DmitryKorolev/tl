@@ -72,7 +72,7 @@ once before import.
   `create` (ADR-0008); a lone terminal-status `create` would leave them absent.
   `closeResolution` sets the resolution (`done`→`status=done`;
   `cancelled`/`duplicate`→`status=cancelled`, `duplicateOf` recorded via the
-  `duplicate-of` meta key).
+  `duplicate-of` meta key). A structured duplicate target absent from the input is skipped and disclosed, including when ordinary metadata supplies the same key. A present target on a record without duplicate resolution is preserved with a disclosure. A duplicate resolution with no target is also preserved and disclosed. Repeated labels and repeated entries in an edge list emit one operation per distinct value.
 - `blockedBy`/`parent`/`related` → one typed `edgeAdd` op each
   (`blocks`/`parent`/`related`); every edge is typed (ADR-0008). An edge whose
   endpoint id is absent from the import is skipped and disclosed (no placeholder
@@ -214,7 +214,7 @@ a carried limitation recorded in [docs/overview.md](../overview.md).
 
 ### Priority and status
 
-`status` maps to the stored enum; an out-of-range `priority` clamps to 0–4 with
+`status` maps to the stored enum; `priority` accepts nonnegative integers and clamps values above 4 with
 disclosure (ADR-0002). A `status`/`closeResolution` value the format does not
 define is a malformed line — fail-closed and disclosed, never silently dropped.
 

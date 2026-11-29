@@ -24,6 +24,7 @@ these primitives.
 -/
 import Tl.Sync.Merge
 import Std.Data.HashSet
+import Std.Sync.Mutex
 
 namespace Tl.Sync
 
@@ -118,6 +119,14 @@ private def localGitTimeoutMs : Nat := 5000
     the failure to prevent. -/
 private def remoteGitTimeoutMs : Nat := 30000
 
+/-- Preserve the deadline diagnostic along with any failed group-cleanup result. -/
+def timeoutDiagnostic (timeoutMs : Nat) (cleanup : Except IO.Error Bool) : String :=
+  let message := s!"timed out after {timeoutMs}ms — a git process or inherited input/output pipe did not finish; stop the hung helper or hook, then retry"
+  match cleanup with
+  | .ok true => message
+  | .ok false => message ++ "; no process was signalled — check for a surviving Git helper"
+  | .error e => message ++ s!"; process cleanup failed: {e} — stop the surviving helper"
+
 /-- Spawn `cfg` with `stdin`, waiting at most `timeoutMs` for it to exit. On
     expiry the isolated process group is sent a termination signal, and no further wait is
     made — so a hung git or inherited pipe cannot wedge a tl
@@ -146,18 +155,17 @@ def runBounded (cfg : IO.Process.SpawnArgs) (stdin : ByteArray) (timeoutMs : Nat
   -- against a synchronous stdin write (its stdout pipe fills with no reader, so it
   -- blocks writing stdout while we block writing stdin). The write task owns `stdinH`,
   -- so the handle closes (child stdin EOF) as soon as the write completes — not at
-  -- function end — which the EOF-driven callers (hash-object/mktree) need; a broken
-  -- pipe (the child already exited) is caught and benign.
+  -- function end — which the EOF-driven callers (hash-object/mktree) need; a failed
+  -- child keeps its own diagnostic, and a successful child must receive all input.
   let outTask ← IO.asTask child.stdout.readBinToEnd Task.Priority.dedicated
   let errTask ← IO.asTask child.stderr.readToEnd Task.Priority.dedicated
   let inTask ← IO.asTask
-    (try (do stdinH.write stdin; stdinH.flush) catch _ => pure ())
+    (do stdinH.write stdin; stdinH.flush)
     Task.Priority.dedicated
-  let timeout := (124, ByteArray.empty,
-    s!"timed out after {timeoutMs}ms — a git process or inherited input/output pipe did not finish; stop the hung helper or hook, then retry")
   if timeoutMs == 0 then
     let code ← child.wait  -- explicit unbounded opt-out includes streams
-    let _ ← IO.ofExcept inTask.get
+    let input := inTask.get
+    if code == 0 then IO.ofExcept input
     let out ← IO.ofExcept outTask.get
     let err ← IO.ofExcept errTask.get
     return (code, out, err)
@@ -170,31 +178,34 @@ def runBounded (cfg : IO.Process.SpawnArgs) (stdin : ByteArray) (timeoutMs : Nat
     if (← IO.hasFinished outTask) && (← IO.hasFinished errTask)
         && (← IO.hasFinished inTask) then
       if let some code ← child.tryWait then
+        if code == 0 then IO.ofExcept inTask.get
         let out ← IO.ofExcept outTask.get
         let err ← IO.ofExcept errTask.get
         return (code, out, err)
     IO.sleep 10
   -- Terminate the isolated process group, including inherited-pipe owners.
   -- A group that exited between observation and cleanup may already be gone.
-  let _ ← (Sys.terminateProcessGroup groupId).toBaseIO
+  let cleanup ← (Sys.terminateProcessGroup groupId).toBaseIO
   -- Reap asynchronously: cleanup must not turn an expired deadline into a
   -- second unbounded wait, even if the OS delays termination.
   let _ ← IO.asTask (do let _ ← child.wait.toBaseIO; pure ()) Task.Priority.dedicated
-  return timeout
+  return (124, ByteArray.empty, timeoutDiagnostic timeoutMs cleanup)
 
 /-- Per-repo memo of the resolved (local, remote) timeouts, so the git-config
     read happens at most once per repo per process (tl is one-shot; a process may
     touch several repos under test) — never once per git call. -/
-initialize timeoutCache : IO.Ref (List (String × Nat × Nat)) ← IO.mkRef []
+initialize timeoutCache : Std.Mutex (Std.HashMap String (Nat × Nat)) ← Std.Mutex.new {}
 
 /-- Read one `tl.git*TimeoutMs` git-config value (ms), falling back to `dflt`
     when unset or non-numeric. The config read is itself bounded (the local
     default) so a hung git can't even wedge timeout resolution. `0` is legal — it
     disables the bound (see `runBounded`). -/
 private def readTimeoutNat (d : Dirs) (key : String) (dflt : Nat) : IO Nat := do
-  let (code, out, _) ← runBounded
+  let (code, out, err) ← runBounded
     { cmd := "git", args := #["-C", repoOf d, "config", "--get", key] } .empty localGitTimeoutMs
-  if code != 0 then return dflt
+  if code == 1 then return dflt
+  if code != 0 then
+    throw (IO.userError s!"cannot read {key} (git exit {code}): {err.trimAscii} — check repository access and Git configuration, then retry")
   return (((String.fromUTF8? out).getD "").trimAscii.toString.toNat?).getD dflt
 
 /-- The (local, remote) git timeouts for `d`, read fresh from git config
@@ -208,12 +219,11 @@ def readTimeoutsUncached (d : Dirs) : IO (Nat × Nat) :=
 /-- The (local, remote) timeouts for `d`, memoized per repo (`timeoutCache`). -/
 private def resolveTimeouts (d : Dirs) : IO (Nat × Nat) := do
   let key := repoOf d
-  match (← timeoutCache.get).find? (fun e => e.1 == key) with
-  | some (_, lo, re) => return (lo, re)
-  | none =>
-    let (lo, re) ← readTimeoutsUncached d
-    timeoutCache.modify (fun c => (key, lo, re) :: c)
-    return (lo, re)
+  timeoutCache.atomically do
+    if let some timeouts := (← get)[key]? then return timeouts
+    let timeouts ← readTimeoutsUncached d
+    modify (·.insert key timeouts)
+    return timeouts
 
 /-- Decode only textual Git commands. Tree listings and blobs use the byte path. -/
 def decodeGitStdout (out : ByteArray) : Except IO.Error String :=
@@ -248,8 +258,7 @@ private def run (d : Dirs) (op : String) (args : List String) (stdin : ByteArray
 
 /-- Run git with raw-`ByteArray` stdin and stdout — the byte-faithful path for
     `hash-object`/`cat-file` (a segment line may carry arbitrary bytes; the union
-    is a *byte*-level line set, ADR-0001 §5). Bounded by `timeoutMs` (default the
-    local bound) like the text `git`, via the shared `runBounded`. -/
+    is a *byte*-level line set, ADR-0001 §5). Uses the configured local Git deadline via `runBounded`. -/
 private def gitBytes (d : Dirs) (args : List String) (stdin : ByteArray := .empty) :
     IO (UInt32 × ByteArray × String) := do
   let (lo, _) ← resolveTimeouts d
@@ -375,6 +384,28 @@ def unionForeign (a b : List ForeignEntry) : List ForeignEntry :=
   let le := fun (x y : ForeignEntry) => lexLeBytes x.name y.name
   unionForeignGo (a.length + b.length) (a.mergeSort le) (b.mergeSort le)
 
+/-- Decode Git's batch response in request order. Only the header is text.
+    Blob sizes frame arbitrary bytes, including embedded NUL and LF. -/
+def decodeBlobBatch (blobs : List SegmentBlob) (raw : ByteArray) :
+    Except Tl.Error (List SegmentData) := do
+  let invalid := Tl.Error.mk' .internal "incomplete or malformed Git blob batch — check the object store and Git executable, then retry sync"
+  let mut pos := 0
+  let mut segments := #[]
+  for blob in blobs do
+    let mut endHeader := pos
+    while endHeader < raw.size && raw[endHeader]! != 10 do
+      endHeader := endHeader + 1
+    let some header := String.fromUTF8? (raw.extract pos endHeader) | throw invalid
+    let [oid, "blob", sizeText] := header.splitOn " " | throw invalid
+    let some size := sizeText.toNat? | throw invalid
+    let start := endHeader + 1
+    let stop := start + size
+    unless oid == blob.oid && raw[stop]? == some 10 do throw invalid
+    segments := segments.push { replicaId := blob.replicaId, bytes := raw.extract start stop }
+    pos := stop + 1
+  unless pos == raw.size do throw invalid
+  return segments.toList
+
 /-- The segments plus carried-unknown entries stored at `ref` (both empty when
     the ref is unset). Reads the commit's tree: a canonical
     `<replica-id>.jsonl` blob is a segment; every other entry — a reserved
@@ -390,9 +421,10 @@ def readPinnedEntries (d : Dirs) (ref : PinnedRef) :
     TlM (List SegmentData × List ForeignEntry) := do
   let listing ← runBytes d "ls-tree" ["ls-tree", "-z", ref.oid]
   let (blobs, foreign) ← MonadExcept.ofExcept (parseTreeListing listing)
-  let segments ← blobs.mapM fun s => do
-    let bytes ← runBytes d "cat-file" ["cat-file", "blob", s.oid]
-    pure { replicaId := s.replicaId, bytes }
+  if blobs.isEmpty then return ([], foreign)
+  let requests := String.join (blobs.map fun blob => blob.oid ++ "\n")
+  let raw ← runBytes d "cat-file" ["cat-file", "--batch"] requests.toUTF8
+  let segments ← MonadExcept.ofExcept (decodeBlobBatch blobs raw)
   return (segments, foreign)
 
 /-- Read an optional captured snapshot; an absent ref contributes no entries. -/
@@ -420,6 +452,34 @@ def readRefEntries (d : Dirs) : TlM (List SegmentData × List ForeignEntry) :=
 /-- The segments stored in the local `refs/tl/log`. -/
 def readRef (d : Dirs) : TlM (List SegmentData) := readRefAt d "refs/tl/log"
 
+/-- Associate one validated object name with each requested blob. -/
+def decodeStoredOids (expected : Nat) (result : String) : Except Tl.Error (List String) := do
+  let oids := result.splitOn "\n"
+  unless oids.length == expected && oids.all (fun oid =>
+      (oid.length == 40 || oid.length == 64) && oid.toList.all Char.isHexDigit) do
+    throw (.mk' .internal "Git returned an incomplete or malformed blob list — check the Git executable and retry sync")
+  return oids
+
+/-- Hash one segment directly. For multiple segments, Git reads private
+    numbered files in one invocation. Quoting follows Git's --stdin-paths
+    convention so a temporary directory containing a newline is unambiguous. -/
+private def storeBlobs (d : Dirs) (segments : List SegmentData) : TlM (List String) := do
+  match segments with
+  | [] => return []
+  | [s] => return [← run d "hash-object" ["hash-object", "-w", "--stdin"] s.bytes]
+  | _ =>
+    IO.FS.withTempDir fun tmp => do
+      let root ← IO.FS.realPath tmp
+      let mut paths := #[]
+      for (segment, index) in segments.zipIdx do
+        let path := root / toString index
+        IO.FS.writeBinFile path segment.bytes
+        let quoted := ((path.toString.replace "\\" "\\\\").replace "\"" "\\\"").replace "\n" "\\n"
+        paths := paths.push ("\"" ++ quoted ++ "\"\n")
+      let result ← run d "hash-object" ["hash-object", "-w", "--no-filters", "--stdin-paths"]
+        (String.join paths.toList).toUTF8
+      MonadExcept.ofExcept (decodeStoredOids segments.length result)
+
 /-- Build a `refs/tl/log` commit (blob per segment plus the carried-unknown
     entries verbatim, one tree, a commit under the neutral identity with
     `parents`) without moving any ref — the caller does the `update-ref` /
@@ -430,9 +490,8 @@ def readRef (d : Dirs) : TlM (List SegmentData) := readRefAt d "refs/tl/log"
     Returns the commit oid. -/
 private def buildCommit (d : Dirs) (segs : List SegmentData) (foreign : List ForeignEntry)
     (parents : List String) : TlM String := do
-  let entries ← segs.mapM fun s => do
-    let oid ← run d "hash-object" ["hash-object", "-w", "--stdin"] s.bytes
-    pure (s!"100644 blob {oid}\t{s.replicaId}.jsonl".toUTF8)
+  let oids ← storeBlobs d segs
+  let entries := segs.zipWith (fun s oid => s!"100644 blob {oid}\t{s.replicaId}.jsonl".toUTF8) oids
   let listing := (entries ++ foreign.map (·.raw)).foldl
     (fun acc entry => (acc ++ entry).push 0) ByteArray.empty
   let tree ← run d "mktree" ["mktree", "-z"] listing
@@ -498,7 +557,7 @@ def gitConfigSet (d : Dirs) (key value : String) : TlM Bool := do
     so a global decoy pushurl added alongside a local one is a real extra push
     target a last-value read would miss. -/
 def gitConfigScopedAll (d : Dirs) (scope key : String) : TlM (List String) := do
-  let o ← (git d ["config", scope, "--get-all", key] : IO _)
+  let o ← (git d ["config", scope, "--includes", "--get-all", key] : IO _)
   if o.exitCode != 0 then return []
   return (o.stdout.splitOn "\n").filterMap (fun l =>
     let t := l.trimAscii.toString; if t.isEmpty then none else some t)
@@ -549,16 +608,6 @@ def gitVersion (timeoutMs : Nat := localGitTimeoutMs) : IO (Option (Nat × Nat))
   | .ok (0, out, _) => return (String.fromUTF8? out).bind parseGitVersion
   | _ => return none
 
-/-- True when `d` is inside a *linked* git worktree — its `--git-dir` differs
-    from the shared `--git-common-dir`. This is exactly where auto-sync's local
-    leg is free and cross-worktree sharing is the point (ADR-0016 §4); false in
-    the main worktree or outside a repo. -/
-def isLinkedWorktree (d : Dirs) : TlM Bool := do
-  let gd ← (git d ["rev-parse", "--git-dir"] : IO _)
-  let gcd ← (git d ["rev-parse", "--git-common-dir"] : IO _)
-  if gd.exitCode != 0 || gcd.exitCode != 0 then return false
-  return gd.stdout.trimAscii.toString != gcd.stdout.trimAscii.toString
-
 /-- The working-tree toplevel of the repository `d` binds to
     (`rev-parse --show-toplevel`), `none` outside any repo or where no
     working tree exists. Under the environment scrub this is git's own
@@ -567,6 +616,20 @@ def isLinkedWorktree (d : Dirs) : TlM Bool := do
 def gitToplevel (d : Dirs) : TlM (Option String) := do
   let o ← (git d ["rev-parse", "--show-toplevel"] : IO _)
   if o.exitCode == 0 then return some o.stdout.trimAscii.toString else return none
+
+/-- True when `d` is inside a *linked* git worktree — its `--git-dir` differs
+    from the shared `--git-common-dir`. This is exactly where auto-sync's local
+    leg is free and cross-worktree sharing is the point (ADR-0016 §4); false in
+    the main worktree or outside a repo. -/
+def isLinkedWorktree (d : Dirs) : TlM Bool := do
+  let some root ← gitToplevel d | return false
+  let worktree := { d with base := root }
+  let gd ← (git worktree ["rev-parse", "--git-dir"] : IO _)
+  let gcd ← (git worktree ["rev-parse", "--git-common-dir"] : IO _)
+  if gd.exitCode != 0 || gcd.exitCode != 0 then return false
+  let resolve (out : IO.Process.Output) :=
+    IO.FS.realPath (System.FilePath.mk root / out.stdout.trimAscii.toString)
+  return (← resolve gd) != (← resolve gcd)
 
 /-- The current branch (`none` on a detached HEAD). -/
 def currentBranch (d : Dirs) : TlM (Option String) := do
@@ -620,13 +683,13 @@ def fetchRemoteLog (d : Dirs) (remote : String)
     (entropy : UInt32 → IO ByteArray := Sys.entropy) :
     TlM (Option String × List SegmentData × List ForeignEntry) := do
   let ls ← run d "ls-remote" ["ls-remote", remote, "refs/tl/log"] (remote := true)
-  if ls.trimAscii.isEmpty then return (none, [], [])
+  unless (ls.splitOn "\n").any (·.endsWith "\trefs/tl/log") do return (none, [], [])
   let bytes ← liftSys (fun e => .mk' .internal
     s!"cannot allocate a private fetch ref: {e} — restore OS entropy and retry `tl sync`") (entropy 16)
   unless bytes.size == 16 do
     throw (.mk' .internal "cannot allocate a private fetch ref: short entropy read — retry `tl sync` and report this if it persists")
   let scratch := "refs/tl/incoming/" ++ Tl.Format.toCrockford (Sys.natOfBytesBE bytes) 26
-  try
+  let fetch : TlM _ := do
     -- Empty refmap prevents configured tracking refspecs from moving the
     -- local task-log ref as a side effect of this fetch.
     let _ ← run d "fetch" ["fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", remote,
@@ -636,8 +699,20 @@ def fetchRemoteLog (d : Dirs) (remote : String)
       | throw (.mk' .internal "the private fetched ref disappeared — retry `tl sync`; another process may be modifying internal refs")
     let (segs, foreign) ← readPinnedEntries d pinned
     return (some pinned.oid, segs, foreign)
-  finally
-    let _ ← run d "update-ref" ["update-ref", "-d", scratch]
+  -- Capture both layers of failure so cleanup always runs and its diagnostic
+  -- can accompany the primary error, including when Git could not be spawned.
+  let attempt {α : Type} (action : TlM α) : BaseIO (Except Tl.Error α) := do
+    match ← action.run.toBaseIO with
+    | .ok result => return result
+    | .error e => return .error (.mk' .internal s!"Git I/O failed: {e} — check Git and repository access, then retry sync")
+  let fetched ← attempt fetch
+  let cleaned ← attempt (run d "update-ref" ["update-ref", "-d", scratch])
+  if let .error cleanup := cleaned then
+    let advice := s!"scratch ref cleanup failed: {cleanup.message}. After resolving the cleanup error, run `git update-ref -d {scratch}` in this repository"
+    match fetched with
+    | .error primary => throw { primary with message := s!"{primary.message}. {advice}" }
+    | .ok _ => throw { cleanup with message := advice }
+  MonadExcept.ofExcept fetched
 
 /-- Build the merge commit (tree = `segs` plus the carried-unknown `foreign`
     entries, parents = `parents`) and compare-and-set the local `refs/tl/log`

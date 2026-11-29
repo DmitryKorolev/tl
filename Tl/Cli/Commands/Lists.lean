@@ -296,7 +296,7 @@ theorem readyRanked_sorted (v : View) (facets : List ListFacet)
     belongs inside the perimeter rather than living as an anonymous `let` that
     the prefix law only resembles. It takes the already-computed queue rather
     than rebuilding it, so naming it costs no second fold. -/
-def readyPage (ranked : List IssueId) (limit : Nat) : List IssueId :=
+def readyPage (ranked : List α) (limit : Nat) : List α :=
   if limit == 0 then ranked else ranked.take limit
 
 /-- The page is a prefix of the queue — including the uncapped `--limit 0`
@@ -718,18 +718,20 @@ def cmdList (dirOverride : Option String) (limit : Nat) (tree showAll skipBad : 
     (if deferred then ["deferred"] else []) ++
     parsed.staleArg.elim [] (fun window => [s!"stale {window}"]))
   let emptyLine := if emptySuffix.isEmpty then "no issues" else s!"no issues{emptySuffix}"
+  let count := visible.length
+  let noun := if count == 1 then "issue" else "issues"
   let summary :=
     if deferred then
       s!"{visible.length} deferred issue(s) (open, deferred until a future time){suffix}"
     else if parsed.staleArg.isSome then
       s!"{visible.length} stale claim(s) (in progress, older than the --stale window){suffix}"
-    else if showAll then s!"Total: {sorted.length} issues ({openN} open, {inProg} in progress){suffix}"
+    else if showAll then s!"Total: {count} {noun} ({openN} open, {inProg} in progress){suffix}"
     else if !parsed.statusArgs.isEmpty then s!"{visible.length} issue(s){suffix}"
     else if anyFilter then s!"{visible.length} open issue(s) ({inProg} in progress){suffix}"
-    else s!"{visible.length} open issues ({inProg} in progress) — --all includes closed"
+    else s!"{count} open {noun} ({inProg} in progress) — --all includes closed"
   -- the --json data is the flat items array (the tree is a human browse mode
   -- only — ADR-0017 §2; a recursive JSON shape isn't pinned)
-  let capped := if limit == 0 then visible else visible.take limit
+  let capped := readyPage visible limit
   -- tree (the default render; `--flat` opts into one-line rows): a forest over
   -- the visible set. Roots = a visible issue with no visible canonical parent
   -- (an orphan, a dangling/cycle parent, or a parent hidden by the filter →
@@ -758,7 +760,7 @@ def cmdList (dirOverride : Option String) (limit : Nat) (tree showAll skipBad : 
           -- discloses how many rows are hidden (a truncated subtree's dangling
           -- `├──` together with "Showing X of Y" reads as "more below").
           let allLines := treeForest st v roots keep v.kids
-          let shown := if limit == 0 then allLines else allLines.take limit
+          let shown := readyPage allLines limit
           String.intercalate "\n" shown
             ++ "\n" ++ footer st summary shown.length allLines.length
     else listRender v capped visible.length summary emptyLine

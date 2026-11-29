@@ -23,7 +23,7 @@ namespace Tl.Store.Sys
 
 /-! ### Open-flag bits (keep in sync with `ffi/tlsys.c`) -/
 
-/-- Open write-only (without it, read-only). -/
+/-- Open write-only. Append, create, exclusive create, and truncate also imply write access. -/
 def flagWrite : UInt32 := 1
 /-- `O_APPEND`: every write goes atomically to the tail (ADR-0015 §2). -/
 def flagAppend : UInt32 := 2

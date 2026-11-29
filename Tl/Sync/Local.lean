@@ -62,7 +62,7 @@ deriving Repr, Inhabited
 private def segsEquivGo : Nat → List SegmentData → List SegmentData → Bool
   | _, [], ys => ys.all (·.bytes == ByteArray.empty)
   | _, x :: xs, [] => (x :: xs).all (·.bytes == ByteArray.empty)
-  | 0, _ :: _, _ :: _ => true
+  | 0, _ :: _, _ :: _ => false
   | fuel + 1, x :: xs, y :: ys =>
     if x.replicaId == y.replicaId then (x.bytes == y.bytes) && segsEquivGo fuel xs ys
     else if decide (x.replicaId ≤ y.replicaId) then
@@ -82,32 +82,13 @@ def segsEquiv (a b : List SegmentData) : Bool :=
     atomic temp-file + rename (ADR-0015 §3, ADR-0016 §1). The caller guarantees
     `replicaId` is not the own replica. The temp name carries CSPRNG bytes so
     each replacement has a fresh temp path;
-    the log dir is created no-follow first, the temp open is no-follow, and the
+    the log dir is created no-follow first, the shared byte writer opens the temp no-follow, and the
     `rename` replaces the target name atomically (raw bytes, never a lossy
     String round-trip — a foreign segment may not be valid UTF-8). -/
 private def writeForeignSegment (d : Dirs) (_held : RefreshLock d) (replicaId : String) (bytes : ByteArray)
     (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit := do
   liftSys (mapSysError d.relLog) (Sys.mkdirNoFollow d.base d.relLog)
-  let entropy ← liftSys (fun e => .mk' .internal s!"entropy unavailable: {e}") (Sys.entropy 8)
-  let rel := d.relSegment replicaId
-  let tmpRel := rel ++ "." ++ toCrockford (Sys.natOfBytesBE entropy) 13 ++ ".tmp"
-  let fd ← liftSys (mapSysError tmpRel) (Sys.openNoFollow d.base tmpRel
-    (Sys.flagCreate ||| Sys.flagWrite ||| Sys.flagTruncate))
-  try
-    liftSys (mapSysError tmpRel) do
-      try
-        Sys.writeAll fd bytes
-        Sys.syncBestEffortWith syncMechanism fd
-      finally
-        Sys.close fd
-  catch e =>
-    let _ ← (IO.FS.removeFile (d.absOf tmpRel)).toBaseIO
-    throw e
-  match ← (IO.FS.rename (d.absOf tmpRel) (d.absOf rel)).toBaseIO with
-  | .ok _ => Sys.afterStorageWrite .replace rel
-  | .error e =>
-    let _ ← (IO.FS.removeFile (d.absOf tmpRel)).toBaseIO
-    throw (mapSysError rel e)
+  writeLocalBytes d (d.relSegment replicaId) bytes syncMechanism
 
 /-- Install a seed under both locks: refresh excludes a foreign rewrite and mutation
     serializes the install with changes to the worktree's authoritative state. -/

@@ -3,12 +3,12 @@
 
 Creates the gitignored `.tl/`, writes the `*` self-ignore (so `tl` never
 touches the repo's own `.gitignore`/`.gitattributes`), mints the replica-id
-from OS-CSPRNG entropy (ADR-0019, via the Store), and seeds the clock.
+from OS-CSPRNG entropy (ADR-0019, via the Store), seeds the clock, and installs the marker when stealth mode is requested.
 Idempotent: an existing state directory is left untouched (a re-mint would
 fork identity). The `refs/tl/log` refspec + auto-sync (Stage 3) and the
 generated `.tl/README.md` + discovery pointer (Stage 2) are deliberately not
 here; repo-toplevel placement and `--dir`/`--json` live in the command layer
-(`Tl/Cli/Commands.lean`'s `cmdInit`), which calls `initAt`.
+(`Tl/Cli/Commands/Setup.lean`'s `cmdInit`), which calls `initAt`.
 -/
 import Tl.Store.Local
 

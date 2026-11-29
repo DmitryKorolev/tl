@@ -110,9 +110,9 @@ def cmdInit (dirOverride : Option String) (stealth : Bool) : TlM CmdOut := do
       if ← liftSys (fun e => .mk' .internal s!"{e}") (rootDir / f).pathExists then
         existing := existing ++ [f]
     if existing.isEmpty then
-      pure [s!"to make tl discoverable to agents, add this line to a root agent file (e.g. AGENTS.md):\n    {discoveryPointer}"]
+      pure ["to make tl discoverable to agents, add this line to a root agent file (e.g. AGENTS.md):", discoveryPointer]
     else
-      pure [s!"to make tl discoverable, add this line to {String.intercalate " / " existing} if not already present:\n    {discoveryPointer}"]
+      pure [s!"to make tl discoverable, add this line to {String.intercalate " / " existing} if not already present:", discoveryPointer]
   let data := Json.mkObj
     [("root", Json.str target.toString),
      ("replica", (replica.map (·.id)).elim Json.null Json.str),
@@ -223,13 +223,18 @@ def cmdImport (dirOverride : Option String) (path : String) (sourceTagArg : Opti
   let result := { result0 with disclosures := result0.disclosures ++ boundsDisc ++ seedDisc }
   -- resolve the target + implicit init (the documented exception to no-auto-init)
   let (target, initNotes) ← initTarget dirOverride
-  let _ ← initAt target
   let d := Dirs.ofStatePath target.toString
+  let refuse := Tl.Error.mk' .forceRequired "this repo already holds task state (a local segment or refs/tl/log) — `import` refuses to double-seed; pass --force to append the import as a fresh seed"
+  -- Check a pre-existing shared log before minting the first local replica.
+  -- The check under both locks still arbitrates concurrent imports.
+  unless force || (← target.pathExists) do
+    if ← logIsNonEmpty d then throw refuse
+  let _ ← initAt target
   let bytes := String.join (result.lines.map (· ++ "\n"))
   withStoreLock d .refresh fun refresh =>
     withStoreLock d .mutation fun mutation => do
       if !force && (← logIsNonEmpty d) then
-        throw (.mk' .forceRequired "this repo already holds task state (a local segment or refs/tl/log) — `import` refuses to double-seed; pass --force to append the import as a fresh seed")
+        throw refuse
       Tl.Sync.installSeedSegment d refresh mutation result.segmentReplica bytes.toUTF8
   let notes := result.disclosures ++ initNotes
   let data := Json.mkObj

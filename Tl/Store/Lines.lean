@@ -5,6 +5,16 @@ import Init.Data.Array.Extract
 
 namespace Tl.Store
 
+theorem byteArrayLawfulBEq : LawfulBEq ByteArray where
+  rfl := by
+    intro a
+    change (a.data == a.data) = true
+    exact beq_self_eq_true a.data
+  eq_of_beq := by
+    intro a b h
+    change (a.data == b.data) = true at h
+    exact ByteArray.ext (eq_of_beq h)
+
 private structure LineScan where
   lines : List ByteArray := []
   start : Nat := 0

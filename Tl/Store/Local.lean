@@ -76,11 +76,11 @@ private def fileContents (d : Dirs) (rel : String) : TlM (Option String) := do
     rather than following it. Note: `rename` follows symlinks in the intermediate
     path components — it is not a per-component no-follow like `Sys.openNoFollow`.
     Intermediate-component safety here rests on the temp open below having just
-    validated the identical sibling prefix (the same `.tl/local/` parent) no-follow
+    validated the identical sibling parent directory no-follow
     microseconds earlier — a swapper would need mid-call write access to the
     already-validated tree. A `renameat`-based no-follow shim would close even that
     window (ADR-0015 §6); the residual is accepted as tiny. -/
-private def writeLocalFile (d : Dirs) (rel : String) (content : String)
+def writeLocalBytes (d : Dirs) (rel : String) (content : ByteArray)
     (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit := do
   -- a per-call CSPRNG temp suffix so concurrent lock-free writers never collide
   -- on one `.tmp` inode (the read-time `ref-mark` refresh writes here without
@@ -97,7 +97,7 @@ private def writeLocalFile (d : Dirs) (rel : String) (content : String)
   try
     liftSys (mapSysError tmpRel) do
       try
-        Sys.writeAll fd content.toUTF8
+        Sys.writeAll fd content
         Sys.syncBestEffortWith syncMechanism fd
       finally
         Sys.close fd
@@ -116,7 +116,11 @@ private def writeLocalFile (d : Dirs) (rel : String) (content : String)
     let _ ← (IO.FS.removeFile (d.absOf tmpRel)).toBaseIO
     throw (mapSysError rel e)
 
-/-- Named targets keep lock-free housekeeping writes away from authoritative files. -/
+private def writeLocalFile (d : Dirs) (rel content : String)
+    (syncMechanism : Sys.SyncMechanism := Sys.sync) : TlM Unit :=
+  writeLocalBytes d rel content.toUTF8 syncMechanism
+
+/-- Write the generated primer at its fixed housekeeping path. Callers that replace authoritative segments use the refresh-locked segment writer. -/
 def writePrimer (d : Dirs) (text : String) : TlM Unit :=
   writeLocalFile d (d.tlRel ++ "/README.md") text
 

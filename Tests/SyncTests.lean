@@ -108,6 +108,10 @@ private def runTl (act : TlM α) : IO (Except Tl.Error α) := act.run
 def syncRefTests : IO (List Outcome) := do
   let mut o : List Outcome := []
   let d ← gitRepo
+  let sub := System.FilePath.mk d.base / "nested"
+  IO.FS.createDirAll sub
+  let linked ← runTl (isLinkedWorktree { d with base := sub.toString })
+  o := o ++ [check "a main worktree subdirectory is classified as main" (linked.toOption == some false)]
   -- inside a repo; an empty repo has no ref yet
   o := o ++ [check "inGitRepo true inside a repo" (← inGitRepo d)]
   o := o ++ [match ← runTl (refTip d) with
@@ -500,6 +504,16 @@ def syncRemoteTests : IO (List Outcome) := do
     `sleep`/`true` — no hung git needed. -/
 def syncTimeoutTests : IO (List Outcome) := do
   let mut o : List Outcome := []
+  let input := ByteArray.mk (Array.replicate 1048576 42)
+  for limit in [0, 5000] do
+    let earlySuccess ← (runBounded { cmd := "true" } input limit).toBaseIO
+    let (failure, _, _) ← runBounded { cmd := "false" } input limit
+    o := o ++ [check s!"a successful child must accept its input (timeout {limit})"
+      (match earlySuccess with | .error _ => true | _ => false),
+      check s!"early failure retains the child exit (timeout {limit})" (failure == 1)]
+  o := o ++ [check "timeout distinguishes missed and failed process cleanup"
+    ((timeoutDiagnostic 10 (.ok false)).contains "no process was signalled" &&
+     (timeoutDiagnostic 10 (.error (IO.userError "fixture"))).contains "fixture")]
   let (c1, _, e1) ← runBounded { cmd := "sleep", args := #["5"] } .empty 200
   let (c2, _, _) ← runBounded { cmd := "true" } .empty 5000
   let (c3, _, _) ← runBounded { cmd := "sleep", args := #["1"] } .empty 0
@@ -519,6 +533,10 @@ def syncTimeoutTests : IO (List Outcome) := do
     [check "tl.gitTimeoutMs git-config overrides the local bound" (lo == 7777) s!"lo={lo}",
      check "tl.gitRemoteTimeoutMs git-config overrides the remote bound" (re == 88888) s!"re={re}",
      check "unset config falls back to the built-in defaults" (lo2 == 5000 && re2 == 30000) s!"lo2={lo2} re2={re2}"]
+  IO.FS.writeFile (System.FilePath.mk plainRepo.base / ".git/config") "[invalid"
+  let badConfig ← (readTimeoutsUncached plainRepo).toBaseIO
+  o := o ++ [check "failed timeout configuration reads give a corrective error"
+    (match badConfig with | .error e => (toString e).contains "cannot read tl.gitTimeoutMs" | _ => false)]
   return o
 
 /-- The ADR-0012 subprocess environment scrub: the pinned variable set, the
@@ -620,7 +638,27 @@ def syncTreeListingTests : List Outcome := Id.run do
      ("invalid oid", treeRecord "x".toUTF8 (oid := "bogus")),
      ("empty name", treeRecord ByteArray.empty),
      ("duplicate name", raw ++ raw)]
-  return [check "an empty tree listing parses as an empty tree"
+  let requests : List SegmentBlob := [⟨replica, oid⟩]
+  let binary := ByteArray.mk #[10, 0, 255]
+  let header := s!"{oid} blob 3\n".toUTF8
+  let batch := (header ++ binary).push 10
+  let malformedBatches := [ByteArray.empty, ByteArray.mk #[255, 10], "bad header\n".toUTF8,
+    s!"{oid} tree 0\n\n".toUTF8, s!"{oid} blob x\n".toUTF8,
+    "wrong blob 0\n\n".toUTF8, header ++ binary, batch.push 0]
+  let batchRows := malformedBatches.zipIdx.map fun (bytes, index) =>
+    check s!"blob batch rejects malformed frame {index}" ((decodeBlobBatch requests bytes).isOk == false)
+  let sha1 := String.ofList (List.replicate 40 'a')
+  let sha256 := String.ofList (List.replicate 64 'b')
+  return batchRows ++ [
+    check "batch writer accepts one full object name per input"
+      ((decodeStoredOids 2 (sha1 ++ "\n" ++ sha256)).toOption == some [sha1, sha256]),
+    check "batch writer refuses missing, extra, abbreviated and nonhex object names"
+      ([decodeStoredOids 2 sha1, decodeStoredOids 1 (sha1 ++ "\n" ++ sha1),
+        decodeStoredOids 1 "abc", decodeStoredOids 1 (String.ofList (List.replicate 40 'z'))].all
+        (fun result => !result.isOk)),
+    check "blob batch preserves arbitrary segment bytes"
+      ((decodeBlobBatch requests batch).toOption.any fun rows => rows.map (·.bytes) == [binary]),
+    check "an empty tree listing parses as an empty tree"
       (match parseTreeListing ByteArray.empty with
        | .ok ([], []) => true
        | _ => false),
@@ -1045,6 +1083,8 @@ def syncFetchIsolationTests : IO (List Outcome) := do
     let branch ← writeRef remote [seg "0123456789abd" "branch\n"] [ordinaryFile] (some firstBranch)
     let _ ← fixtureGit remote ["update-ref", "refs/heads/main", branch]
     let _ ← fixtureGit remote ["update-ref", "-d", "refs/tl/log"]
+    let _ ← fixtureGit remote ["update-ref", "refs/heads/demo/refs/tl/log", branch]
+    let (absent, _, _) ← fetchRemoteLog d "origin"
     let expected ← writeRef remote [seg "0123456789abc" "task\n"] [] none
     let _ ← fixtureGit d ["config", "--add", "remote.origin.fetch", "+refs/tl/log:refs/tl/log"]
     let seed ← fixtureGit d ["fetch", "origin", "refs/heads/main"]
@@ -1068,6 +1108,7 @@ def syncFetchIsolationTests : IO (List Outcome) := do
     let remaining ← refs
     let localPinned ← pinLogRef d
     let mut rows := [
+      check "a ref suffix match cannot impersonate the absent task log" absent.isNone,
       check "overlapping fetches use distinct live private refs" (← overlap.get),
       check "ordinary FETCH_HEAD replacement cannot change transport evidence"
         (tip == some expected && segments.map segStr == ["task\n"] && foreign.isEmpty
@@ -1111,6 +1152,22 @@ def syncFetchIsolationTests : IO (List Outcome) := do
     rows := rows ++ [check "a transport failure after allocation traverses cleanup"
       ((match fetchFailed with | .error e => e.code == .internal | .ok _ => false)
         && (← refs).isEmpty)]
+    for ioFailure in [false, true] do
+      let bothFailed : Except Tl.Error (Option String × List SegmentData × List ForeignEntry) ←
+        (fetchRemoteLog d "origin" (afterFetch := do
+          for name in ← refs do
+            IO.FS.writeFile (System.FilePath.mk d.base / ".git" / (name ++ ".lock")) ""
+          if ioFailure then (throw (IO.userError "primary fetch error") : IO Unit)
+          else throw (.mk' .usage "primary fetch error"))).run
+      let leftover ← refs
+      rows := rows ++ [check s!"double failure retains the primary error and names the leftover ref (IO={ioFailure})"
+        (match bothFailed, leftover with
+         | .error e, [ref] => e.code == (if ioFailure then .internal else .usage) &&
+             e.message.contains "primary fetch error" && e.message.contains s!"git update-ref -d {ref}"
+         | _, _ => false)]
+      for name in leftover do
+        IO.FS.removeFile (System.FilePath.mk d.base / ".git" / (name ++ ".lock"))
+        let _ ← fixtureGit d ["update-ref", "-d", name]
     let cleanupFailed : Except Tl.Error (Option String × List SegmentData × List ForeignEntry) ←
       (fetchRemoteLog d "origin" (afterFetch := do
         for name in ← refs do

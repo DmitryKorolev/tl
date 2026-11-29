@@ -8,18 +8,7 @@ namespace Tl.Sync
 
 open Tl.Store
 
--- ByteArray's executable equality compares its data array. These local
--- instances connect that implementation to the standard hash-set lemmas;
--- they neither change its native comparator nor its hash function.
-local instance : LawfulBEq ByteArray where
-  rfl := by
-    intro a
-    change (a.data == a.data) = true
-    exact beq_self_eq_true a.data
-  eq_of_beq := by
-    intro a b h
-    change (a.data == b.data) = true at h
-    exact ByteArray.ext (eq_of_beq h)
+attribute [local instance] Tl.Store.byteArrayLawfulBEq
 
 /-- Select received complete lines absent from the current local segment.
     Index the local lines once: expected O(local bytes + received bytes),

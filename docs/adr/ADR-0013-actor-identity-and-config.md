@@ -26,6 +26,8 @@ The current actor resolves in this order, first hit wins:
 3. git `user.email` (via `git config user.email`);
 4. `<os-user>@<hostname>` as a last-resort fallback.
 
+An explicitly empty actor flag or selected `TL_ACTOR` value is a usage error. Omit the flag or unset the environment variable to use the next identity source.
+
 This deliberately inherits the repository's existing git identity convention:
 `git user.email` is already visible to collaborators through git history in a
 normal shared repo. `tl` does not treat the actor as private. It may expose the
