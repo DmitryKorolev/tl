@@ -1402,6 +1402,19 @@ private def gitEnvMatrixRows (exe : System.FilePath) : IO (List Outcome) := do
     [check "a rewrite of a non-first pushurl is disclosed (all-URLs comparison)"
        (s18d.exitCode == 0 && (s18d.stdout.splitOn "\"remoteRewrite\"").length > 1
          && (s18d.stdout.splitOn midDecoy.toString).length > 1) s18d.stdout]
+  -- A rewrite may resolve to a relative path spelled like its remote name.
+  IO.FS.createDirAll (mid / "origin")
+  git mid ["config", "url.origin.insteadOf", midOther.toString]
+  let sameName ← spawn ["doctor", "--json"] [] (some mid)
+  let rewrite := (Json.parse sameName.stdout).toOption.bind fun result => do
+    let row ← (jArr ((jGet result "data").getD .null) "checks").find?
+      (fun c => jStr c "name" == some "gitRouting")
+    jGet row "remoteRewrite"
+  o := o ++ [check "doctor keeps a rewritten push URL equal to the remote name"
+    (sameName.exitCode == 0 && rewrite.any (fun info =>
+      jStr info "remote" == some "origin" &&
+      jStr info "configured" == some midOther.toString &&
+      jStr info "effective" == some "origin")) sameName.stdout]
   -- (19) the branch.<current>.remote selector injected from global (tl.remote
   --      unset) redirects the remote choice — the selector chain must check it
   let br := tmp / "branchsel"
@@ -1426,6 +1439,44 @@ private def gitEnvMatrixRows (exe : System.FilePath) : IO (List Outcome) := do
   o := o ++
     [check "an injected branch.<current>.remote selector is flagged"
        (s19.exitCode == 0 && (s19.stdout.splitOn s!"branch.{curBranch}.remote").length > 1) s19.stdout]
+  -- Selectively break Git reads in the actual public commands. Every other
+  -- command is delegated, including the bootstrap read of the timeout budget.
+  let shim := tmp / "git-read-shim"
+  IO.FS.createDirAll shim
+  IO.FS.writeFile (shim / "git") r#"#!/bin/sh
+if [ "$1" = "-C" ]; then
+  if [ "$3 $4 $5" = "$TL_TEST_FAIL_READ" ]; then
+    if [ "$TL_TEST_READ_STATUS" = "timeout" ]; then sleep 2; fi
+    echo "fixture Git read failed" >&2
+    exit 2
+  fi
+fi
+exec "$TL_TEST_REAL_GIT" "$@"
+"#
+  let mode ← IO.Process.output {cmd := "chmod", args := #["0700", (shim / "git").toString]}
+  let realGit ← IO.Process.output {cmd := "sh", args := #["-c", "command -v git"]}
+  unless mode.exitCode == 0 && realGit.exitCode == 0 do
+    throw (IO.userError "could not prepare the Git read fixture")
+  git br ["config", "tl.gitTimeoutMs", "500"]
+  let path := (← IO.getEnv "PATH").getD ""
+  for status in ["error", "timeout"] do
+    let overrides (read : String) :=
+      [("PATH", some (shim.toString ++ ":" ++ path)),
+       ("TL_TEST_REAL_GIT", some realGit.stdout.trimAscii.toString),
+       ("TL_TEST_FAIL_READ", some read), ("TL_TEST_READ_STATUS", some status)]
+    let evidence := if status == "timeout" then "exit 124" else "fixture Git read failed"
+    let sync ← spawn ["sync", "--json"] (overrides "config --get remote.origin.url") (some br)
+    o := o ++ [check s!"sync fails on an unreadable configured remote ({status})"
+      (sync.exitCode == 1 && sync.stdout.contains evidence &&
+        !(sync.stdout.contains "no-upstream")) sync.stdout]
+    for read in ["config --get-all remote.origin.pushurl", "remote get-url --push"] do
+      let doctor ← spawn ["doctor", "--json"] (overrides read) (some br)
+      let row := (Json.parse doctor.stdout).toOption.bind (fun result =>
+        (jArr ((jGet result "data").getD .null) "checks").find? (fun c =>
+          jStr c "name" == some "gitRouting"))
+      o := o ++ [check s!"doctor warns when {read} fails ({status})"
+        (doctor.exitCode == 0 && row.any (fun c => jStr c "status" == some "warn" &&
+          (jStr c "message").any (·.contains evidence))) doctor.stdout]
   return o
 
 /-- Spawned-binary hostile-environment matrix. Fixture git calls throw, so a
@@ -2162,22 +2213,35 @@ def cliConsistencyTests : IO (List Outcome) := do
   -- the LWW state in both directions (the bare-hlc comparison bug class)
   let a ← mkIssue dir "TieA"
   let b ← mkIssue dir "TieB"
+  let c ← mkIssue dir "ClaimWins"
+  let d ← mkIssue dir "NonClaimStatusWins"
   -- later than the local creates, within the skew window (ADR-0007)
   let h := ((← nowMs) + 60000) * 2 ^ 16
   let log := System.FilePath.mk dir / "log"
   IO.FS.writeFile (log / "1zzzzzzzzzzzz.jsonl")
     (foreignLine (.close a .Done) h "1zzzzzzzzzzzz" "eve" 1 ++ "\n"
-      ++ foreignLine (.reopen b) h "1zzzzzzzzzzzz" "eve" 2 ++ "\n")
+      ++ foreignLine (.reopen b) h "1zzzzzzzzzzzz" "eve" 2 ++ "\n"
+      ++ foreignLine (.close c .Done) h "1zzzzzzzzzzzz" "eve" 3 ++ "\n"
+      ++ foreignLine (.claim d "eve") h "1zzzzzzzzzzzz" "eve" 4 ++ "\n")
   IO.FS.writeFile (log / "2zzzzzzzzzzzz.jsonl")
     (foreignLine (.reopen a) h "2zzzzzzzzzzzz" "mallory" 1 ++ "\n"
-      ++ foreignLine (.close b .Done) h "2zzzzzzzzzzzz" "mallory" 2 ++ "\n")
+      ++ foreignLine (.close b .Done) h "2zzzzzzzzzzzz" "mallory" 2 ++ "\n"
+      ++ foreignLine (.claim c "mallory") h "2zzzzzzzzzzzz" "mallory" 3 ++ "\n"
+      ++ foreignLine (.create d { status := some .InProgress }) h "2zzzzzzzzzzzz" "mallory" 4 ++ "\n")
   o := o ++
     [← expectData "same-hlc reopen wins by stamp order: open, no closedAt"
       ["show", "tl-" ++ a, "--dir", dir]
       (fun j => jStr j "status" == some "open" && (jStr j "closedAt").isNone),
      ← expectData "same-hlc close wins by stamp order: done, closedAt present"
       ["show", "tl-" ++ b, "--dir", dir]
-      (fun j => jStr j "status" == some "done" && (jStr j "closedAt").isSome)]
+      (fun j => jStr j "status" == some "done" && (jStr j "closedAt").isSome),
+     ← expectData "a merged claim supersedes the earlier close timestamp"
+      ["show", "tl-" ++ c, "--dir", dir]
+      (fun j => jStr j "status" == some "in_progress" && (jStr j "closedAt").isNone
+        && (jStr j "claimedAt").isSome),
+     ← expectData "a winning in-progress create clears the earlier claim timestamp"
+      ["show", "tl-" ++ d, "--dir", dir]
+      (fun j => jStr j "status" == some "in_progress" && (jStr j "claimedAt").isNone)]
   -- a record stamped by another replica refuses its segment
   let dir2 ← freshDir
   let _ ← mkIssue dir2 "Mine"
@@ -3238,7 +3302,7 @@ def provenanceAgreementTests : List Outcome :=
     let b := provenanceOf ops i
     check s!"provenance map ≡ per-id scan for {i}"
       (a.createdAt == b.createdAt
-        && a.closedAt == b.closedAt && a.claimedAt == b.claimedAt
+        && a.lastClaim == b.lastClaim
         && a.createdBy == b.createdBy && a.createdReplica == b.createdReplica
         -- cmdList sorts on Prov.createdAt instead of the O(N) createdAtOf find;
         -- for a present issue they must coincide (both = the min create-tag HLC)
@@ -3257,13 +3321,10 @@ def treeCycleRenderTests : List Outcome :=
   let a := "a000000000000000"
   let b := "b000000000000000"
   let mkView (s : State) : View :=
-    { dirs := ⟨"", ".tl"⟩
-      loaded := { state := s, ops := [], refused := [], skipped := [], deferred := [],
-                  maxHlc := 0, maxDeferredHlc := 0, warnings := [], segmentCount := 0 }
-      now := 0, replica := none
-      rollup := s.effStatusAll, present := s.presentIssues, edges := s.presentEdges, pedges := s.parentEdges
-      prov := Tl.Crdt.AMap.empty
-      idx := ViewIndex.of s.data s.effStatusAll s.presentIssues s.presentEdges s.parentEdges Tl.Crdt.AMap.empty s.edges.adds.toList s.edges.removed.toList }
+    View.ofLoaded ⟨"", ".tl"⟩
+      { state := s, ops := [], refused := [], skipped := [], deferred := [],
+        maxHlc := 0, maxDeferredHlc := 0, warnings := [], segmentCount := 0 }
+      0 none
   -- a 2-cycle: a parent-of b, b parent-of a
   let sCyc := Tl.Kernel.fold [
     Op.create a stA { title := some "A" }, Op.create b stB { title := some "B" },
@@ -3321,14 +3382,10 @@ def showRelationshipTests : List Outcome := Id.run do
   let later := "n000000000000000"
   let stamp (n : Nat) : Tl.Crdt.Stamp := ⟨n, 7, n⟩
   let mkView (s : State) : View :=
-    { dirs := ⟨"", ".tl"⟩
-      loaded := { state := s, ops := [], refused := [], skipped := [], deferred := [],
-                  maxHlc := 0, maxDeferredHlc := 0, warnings := [], segmentCount := 0 }
-      now := 0, replica := none
-      rollup := s.effStatusAll, present := s.presentIssues, edges := s.presentEdges, pedges := s.parentEdges
-      prov := Tl.Crdt.AMap.empty
-      idx := ViewIndex.of s.data s.effStatusAll s.presentIssues s.presentEdges s.parentEdges
-        Tl.Crdt.AMap.empty s.edges.adds.toList s.edges.removed.toList }
+    View.ofLoaded ⟨"", ".tl"⟩
+      { state := s, ops := [], refused := [], skipped := [], deferred := [],
+        maxHlc := 0, maxDeferredHlc := 0, warnings := [], segmentCount := 0 }
+      0 none
   let s := Tl.Kernel.fold [
     Op.create root (stamp 1) { title := some "Current work", status := some .InProgress },
     Op.create parent (stamp 2) { title := some "Planning", priority := some (1 : Fin 5) },
@@ -3780,13 +3837,10 @@ def canonicalParentTieTests : List Outcome :=
     Op.edgeAdd (pOld, child, .Parent) ⟨20, 7, 4⟩,
     Op.edgeAdd (pNew, child, .Parent) ⟨21, 7, 5⟩]
   let v : View :=
-    { dirs := ⟨"", ".tl"⟩
-      loaded := { state := s, ops := [], refused := [], skipped := [], deferred := [],
-                  maxHlc := 0, maxDeferredHlc := 0, warnings := [], segmentCount := 0 }
-      now := 0, replica := none
-      rollup := s.effStatusAll, present := s.presentIssues, edges := s.presentEdges, pedges := s.parentEdges
-      prov := Tl.Crdt.AMap.empty
-      idx := ViewIndex.of s.data s.effStatusAll s.presentIssues s.presentEdges s.parentEdges Tl.Crdt.AMap.empty s.edges.adds.toList s.edges.removed.toList }
+    View.ofLoaded ⟨"", ".tl"⟩
+      { state := s, ops := [], refused := [], skipped := [], deferred := [],
+        maxHlc := 0, maxDeferredHlc := 0, warnings := [], segmentCount := 0 }
+      0 none
   -- a parent edge to an absent child (dangling): parentEdges drops it, so the
   -- fast presence-filter must too
   let sDangling := Tl.Kernel.fold [
@@ -3813,14 +3867,10 @@ def canonicalParentTieTests : List Outcome :=
     Op.edgeRemove (pA, kid, .Parent) (Tl.Crdt.FinSet.singleton high),  -- observed only `high`
     Op.edgeAdd (pB, kid, .Parent) mid]
   let vBug : View :=
-    { dirs := ⟨"", ".tl"⟩
-      loaded := { state := sBug, ops := [], refused := [], skipped := [], deferred := [],
-                  maxHlc := 0, maxDeferredHlc := 0, warnings := [], segmentCount := 0 }
-      now := 0, replica := none
-      rollup := sBug.effStatusAll, present := sBug.presentIssues, edges := sBug.presentEdges
-      pedges := sBug.parentEdges, prov := Tl.Crdt.AMap.empty
-      idx := ViewIndex.of sBug.data sBug.effStatusAll sBug.presentIssues sBug.presentEdges
-               sBug.parentEdges Tl.Crdt.AMap.empty sBug.edges.adds.toList sBug.edges.removed.toList }
+    View.ofLoaded ⟨"", ".tl"⟩
+      { state := sBug, ops := [], refused := [], skipped := [], deferred := [],
+        maxHlc := 0, maxDeferredHlc := 0, warnings := [], segmentCount := 0 }
+      0 none
   -- an explicit parentId tie-break: two surviving parent edges with the *same*
   -- max live tag (identical stamps — a collision the join tolerates). The pick
   -- is the greater parentId ("f…" > "e…"), deterministic regardless of
@@ -3886,26 +3936,20 @@ def rowAccessorAgreementTests : List Outcome :=
   let rollup := s.effStatusAll
   let edges := s.presentEdges
   let pedges := s.parentEdges
-  -- a non-empty prov so `v.provFor` (reads the provH hash copy) is checked
-  -- against `provOf` (reads the AMap) on populated entries, not a vacuous
-  -- both-default-{} match: `a` carries created/updated/close, `d` a claim.
-  let prov : Tl.Crdt.AMap IssueId Prov :=
-    (Tl.Crdt.AMap.empty.insert a
-        { created := some (⟨100, 7, 5⟩, some "alice"),
-          lastClose := some ⟨300, 7, 7⟩ }).insert d
-        { created := some (⟨150, 8, 9⟩, some "bob"), lastClaim := some ⟨400, 8, 10⟩ }
-  let v : View :=
-    { dirs := ⟨"", ".tl"⟩
-      loaded := { state := s, ops := [], refused := [], skipped := [], deferred := [],
-                  maxHlc := 0, maxDeferredHlc := 0, warnings := [], segmentCount := 0 }
-      now, replica := none
-      rollup, present := s.presentIssues, edges, pedges, prov
-      idx := ViewIndex.of s.data rollup s.presentIssues edges pedges prov s.edges.adds.toList s.edges.removed.toList }
+  -- Nonempty provenance exercises hashed lookups on both present and absent entries.
+  let ops : List ParsedOp :=
+    [{ v := 1, op := .create a {}, stamp := ⟨100, 7, 5⟩, actor := some "alice" },
+     { v := 1, op := .create d {}, stamp := ⟨150, 8, 9⟩, actor := some "bob" },
+     { v := 1, op := .claim d "bob", stamp := ⟨400, 8, 10⟩, actor := some "bob" }]
+  let v := View.ofLoaded ⟨"", ".tl"⟩
+    { state := s, ops, refused := [], skipped := [], deferred := [],
+      maxHlc := 0, maxDeferredHlc := 0, warnings := [], segmentCount := 0 }
+    now none
   s.presentIssues.map (fun i =>
     let dh := v.issueData i
     let ds := s.issueData i
     let pa := v.provFor i
-    let pb := provOf prov i
+    let pb := provenanceOf ops i
     check s!"row accessors ≡ spec for {i}"
       (  (dh.statusOf == ds.statusOf)
       && (dh.priorityOf == ds.priorityOf)
@@ -3924,7 +3968,7 @@ def rowAccessorAgreementTests : List Outcome :=
       && (v.duplicateOf i == duplicateOf s i)
       && (canonicalParentE v i == s.canonicalParent i)
       && (pa.createdAt == pb.createdAt
-          && pa.closedAt == pb.closedAt && pa.claimedAt == pb.claimedAt
+          && pa.lastClaim == pb.lastClaim
           && pa.createdBy == pb.createdBy && pa.createdReplica == pb.createdReplica)))
 
 /-- `readyRanked` and `View.ofLoaded` over a folded state, in-process: the two
@@ -4774,6 +4818,10 @@ def cliListStaleTests : IO (List Outcome) := do
       ["list", "--stale", "1h", "--json", "--dir", dir]
       (fun j => jNat j "count" == some 1 && (jArr j "items").length == 1
         && ((jArr j "items").head?.bind (fun e => jStr e "id")) == some ("tl-" ++ staleId))]
+  o := o ++ [← (do match ← run' ["list", "--stale", "1h", "--dir", dir] with
+    | .ok out => pure (check "one stale claim uses the singular footer"
+        (out.human.contains "1 stale claim (") out.human)
+    | .error e => pure (check "one stale claim uses the singular footer" false e.message))]
   -- (2) --stale 3h ⇒ the 2h-old claim is within the window ⇒ nothing stale
   o := o ++ [← expectData "list --stale 3h shows nothing (the claim is younger than the window)"
       ["list", "--stale", "3h", "--json", "--dir", dir]
@@ -4810,7 +4858,7 @@ def cliListStaleTests : IO (List Outcome) := do
   -- (human) the stale render is non-empty and carries the stale-claim summary
   o := o ++ [← (do match ← run' ["list", "--stale", "1h", "--dir", dir] with
     | .ok out => pure (check "list --stale human render shows the stale-claim summary, not 'no issues'"
-        ((out.human.splitOn "stale claim").length ≥ 2 && (out.human.splitOn "no issues").length == 1) out.human)
+        ((out.human.splitOn "2 stale claims (").length ≥ 2 && (out.human.splitOn "no issues").length == 1) out.human)
     | .error e => pure { name := "stale human render", passed := false, msg := e.message })]
   return o
 
@@ -5694,7 +5742,7 @@ def cliListBlockedTests : IO (List Outcome) := do
   let _ ← run' ["defer", "tl-" ++ dfr, "--until", "2099-01-01", "--dir", dir3, "--actor", "t"]
   let deferredHit ← (match ← run' ["list", "--deferred", "--flat", "--dir", dir3] with
     | .ok out => pure (check "a matching --deferred headline does not repeat the facet"
-        ((out.human.splitOn "deferred until a future time").length > 1
+        ((out.human.splitOn "1 deferred issue (").length > 1
           && (out.human.splitOn "filtered by deferred").length == 1) out.human)
     | .error e => pure { name := "list --deferred hit human", passed := false, msg := e.message })
   o := o ++ [deferredEmpty, staleEmpty, deferredHit]
@@ -6784,14 +6832,14 @@ def cliImportBoundsTests : IO (List Outcome) := do
   let (fp20, dir20) ← writeJsonl [Json.mkObj [("id", Json.str "A"), ("title", Json.str "t")]]
   o := o ++ [← expectErr "import: a --source tag over 1024 bytes fails on the derived ext:<source> key bound (limit 1024)"
     ["import", fp20, "--dir", dir20, "--source", rep 1025] .forceRequired
-    (fun e => vioHasFieldLimit e "sourceTag" 1024)]
+    (fun e => vioHasFieldLimit e "sourceTag" 1024 && e.message.contains "--source tag")]
   let (fp20b, dir20b) ← writeJsonl [Json.mkObj [("id", Json.str "A"), ("title", Json.str "t")]]
   o := o ++ [← expectErr "import: a --source tag over 4096 bytes also fails the import:source VALUE bound (limit 4096), a distinct branch"
     ["import", fp20b, "--dir", dir20b, "--source", rep 4097] .forceRequired
     (fun e => vioHasFieldLimit e "sourceTag" 4096)]
   o := o ++ [← expectData "import --allow-large: the over-4096 --source tag imports verbatim with the import:source value disclosure"
     ["import", fp20b, "--dir", dir20b, "--source", rep 4097, "--allow-large"]
-    (fun j => jNat j "issues" == some 1 && discSays "import:source" j)]
+    (fun j => jNat j "issues" == some 1 && discSays "import:source" j && discSays "import --source tag" j)]
   -- 12. the DoS cap tails: >100 violations keeps violationCount honest while the
   --     machine list is capped at 100; >200 under --allow-large emits the aggregate
   --     tail; a >5-record cycle basin emits the "and N more" disclosure
@@ -7326,7 +7374,7 @@ private def cliReviewRegressionTests : IO (List Outcome) := do
         ("meta", Json.mkObj [("duplicate-of", .str value), ("ext:import", .str "shadow"),
           ("import:source", .str "shadow")])] ++
         if structured then [("duplicateOf", .str "A")] else [])).compress
-    IO.FS.writeFile duplicate ("{\"id\":\"A\",\"title\":\"A\"}\n" ++
+    IO.FS.writeFile duplicate ("{\"id\":\"A\",\"title\":\"A\",\"source\":\"external\",\"priority\":2.0}\n" ++
       String.intercalate "\n" [duplicateRow "conflict" true "wrong",
         duplicateRow "agreement" true target, duplicateRow "raw" false "literal"])
     let metaDir := (root / "metadata").toString
@@ -7339,6 +7387,8 @@ private def cliReviewRegressionTests : IO (List Outcome) := do
         (installed.isOk && jSub data "meta" "duplicate-of" == some expected &&
           jSub data "meta" "import:source" == some "import" &&
           jSub data "meta" "ext:import" == some source) data.compress
+    let sourceShow ← run' ["show", "tl-" ++ target, "--dir", metaDir]
+    let sourceData := (sourceShow.toOption.map (·.data)).getD .null
     let importEdgeFile := root / "import-edges.jsonl"
     IO.FS.writeFile importEdgeFile (String.intercalate "\n" [
       "{\"id\":\"A\",\"title\":\"target\"}",
@@ -7400,6 +7450,13 @@ private def cliReviewRegressionTests : IO (List Outcome) := do
       check "both list footers use singular for one issue"
         (listOne.toOption.any (fun out => out.human.contains "1 open issue (" ) &&
          listAllOne.toOption.any (fun out => out.human.contains "Total: 1 issue (")),
+      check "import accepts integral decimal priorities and keeps the reserved source marker"
+        (jNat sourceData "priority" == some 2 &&
+          jSub sourceData "meta" "import:source" == some "import"),
+      check "import discloses distinct top-level and explicit metadata values it overrides"
+        (installed.toOption.any fun out =>
+          out.notes.any (·.contains "record A: supplied metadata 'import:source' was overridden") &&
+          out.notes.any (·.contains "record conflict: supplied metadata 'ext:import' was overridden")),
       check "missing structured duplicate link is skipped and disclosed"
         ((jSub edgeData "meta" "duplicate-of").isNone && edgeImport.toOption.any
           (fun out => out.notes.any (·.contains "duplicateOf 'missing'"))),

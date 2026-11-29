@@ -96,7 +96,11 @@ private def reconcileRemote (d : Dirs) (remote : String)
     let parents := ([localTip, remoteTip].filterMap id).eraseDups
     beforeCas
     match ← writeRefMergeCas d merged (unionForeign localForeign remoteForeign) parents localTip with
-    | none => reconcileRemote d remote push beforeCas pulled fuel  -- local ref moved under us: retry
+    | none =>
+      if fuel == 0 then
+        throw (.mk' .internal
+          "sync: concurrent writers kept the local refs/tl/log locked or moving — let the other writer finish, then retry `tl sync`")
+      reconcileRemote d remote push beforeCas pulled fuel
     | some commit =>
       if needPush then
         if ← push d remote commit then

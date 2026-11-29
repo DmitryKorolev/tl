@@ -31,8 +31,9 @@ carried assumption (the Trusted section below) — never a vibe.
 
 | Claim | Statement (shape) | ADR |
 |---|---|---|
-| Import metadata | Looking up a reserved source reference, source tag, or resolved structured duplicate target in the generated seed metadata returns the reserved value for every explicit source metadata map. | 0005 |
-| Import seed | A missing structured duplicate target leaves no duplicate metadata key. The lists used to emit labels and edges contain no repeated values. When the claim physical time is at most the close physical time, the packed claim timestamp is strictly earlier. | 0005 |
+| Import metadata | Looking up a reserved source reference, source tag, or resolved structured duplicate target in the generated seed metadata returns the reserved value for every explicit source metadata map. Collision disclosures name exactly the reserved keys with a different supplied value. | 0005 |
+| Import seed | A missing structured duplicate target leaves no duplicate metadata key. A present target retains its mapped issue ID. The label and edge lists contain each distinct input value once and are sublists of their inputs. When the claim physical time is at most the close physical time, the packed claim timestamp is strictly earlier. | 0005 |
+| Lifecycle provenance | The stored closed status has a timestamp exactly when its winning status write is terminal. A claim timestamp belongs to the winning in-progress write if its stamp is the latest claim stamp. Permuting the operation list preserves both the per-issue and batched create and claim provenance, with the actor breaking exact create-stamp ties. | 0008 |
 | Indexed CLI projections | For a view built from a loaded snapshot, effective status, blocked and deferred agree with the reference projections for every ID. Canonical parent agrees for every present child. | 0024 |
 | Import hash inputs | The first colon separates a validated source tag from any source ID or replica fingerprint. In the nonce input the fixed-width target disambiguates records, conditional on distinct records receiving distinct issue IDs. | 0005, 0007 |
 | CRDT convergence | the state join (issues/edges/labels OR-Sets, scalar LWW-registers, and the per-key-LWW `meta` map) is commutative, associative, idempotent ⇒ replicas with the same op-set materialize identical state | 0002, 0004 |

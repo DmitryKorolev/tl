@@ -76,8 +76,9 @@ def wire : ErrorCode → String
   | .unsafePath => "unsafe-path"
   | .verifyFailed => "verify-failed"
 
-/-- The stable nonzero process exit code (ADR-0008; `corrupt-clock` and
-    `corrupt-replica` share `9` by that assignment). -/
+/-- Stable nonzero exit codes (ADR-0008). Use the wire code to distinguish
+    `usage` and `not-quarantinable` (2), `not-found` and `stale-line` (4),
+    and `corrupt-clock` and `corrupt-replica` (9). -/
 def exitCode : ErrorCode → UInt32
   | .staleLine => 4
   | .notQuarantinable => 2
@@ -100,7 +101,7 @@ def exitCode : ErrorCode → UInt32
   | .unsafePath => 16
   | .verifyFailed => 17
 
-/-- Every code, for table-driven tests (kept in `wire`-table order). -/
+/-- Every code, for table-driven tests. -/
 def all : List ErrorCode :=
   [.usage, .internal, .noProject, .notFound, .ambiguousId, .forceRequired,
    .malformedLine, .unknownVersion, .corruptClock, .corruptReplica,

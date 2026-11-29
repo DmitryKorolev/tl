@@ -197,7 +197,7 @@ def runBounded (cfg : IO.Process.SpawnArgs) (stdin : ByteArray) (timeoutMs : Nat
 initialize timeoutCache : Std.Mutex (Std.HashMap String (Nat × Nat)) ← Std.Mutex.new {}
 
 /-- Read one `tl.git*TimeoutMs` git-config value (ms), falling back to `dflt`
-    when unset or non-numeric. The config read is itself bounded (the local
+    when unset. The config read is itself bounded (the local
     default) so a hung git can't even wedge timeout resolution. `0` is legal — it
     disables the bound (see `runBounded`). -/
 private def readTimeoutNat (d : Dirs) (key : String) (dflt : Nat) : IO Nat := do
@@ -206,7 +206,10 @@ private def readTimeoutNat (d : Dirs) (key : String) (dflt : Nat) : IO Nat := do
   if code == 1 then return dflt
   if code != 0 then
     throw (IO.userError s!"cannot read {key} (git exit {code}): {err.trimAscii} — check repository access and Git configuration, then retry")
-  return (((String.fromUTF8? out).getD "").trimAscii.toString.toNat?).getD dflt
+  let some timeout := (String.fromUTF8? out).bind (fun raw =>
+        raw.trimAscii.toString.toNat?)
+    | throw (IO.userError s!"invalid {key} — set a nonnegative integer in milliseconds (0 disables the timeout), or unset the key")
+  return timeout
 
 /-- The (local, remote) git timeouts for `d`, read fresh from git config
     (`tl.gitTimeoutMs` / `tl.gitRemoteTimeoutMs`, ms; defaults `localGitTimeoutMs`
@@ -250,6 +253,15 @@ private def git (d : Dirs) (args : List String) (stdin : ByteArray := .empty)
 private def gitErr (op : String) (o : IO.Process.Output) : Tl.Error :=
   .mk' .internal s!"git {op} failed (exit {o.exitCode}): {o.stderr.trimAscii.toString} — repair Git/repository access, then retry `tl sync`"
 
+private def gitRead (d : Dirs) (op : String) (args : List String)
+    (env : List (String × Option String) := []) : TlM IO.Process.Output :=
+  liftSys (fun e => .mk' .internal
+    s!"cannot read Git {op}: {e} — check Git and repository access, then retry")
+    (git d args (env := env))
+
+private def outsideGitRepo (o : IO.Process.Output) : Bool :=
+  o.exitCode == 128 && o.stderr.startsWith "fatal: not a git repository"
+
 private def run (d : Dirs) (op : String) (args : List String) (stdin : ByteArray := .empty)
     (env : List (String × Option String) := []) (remote : Bool := false) : TlM String := do
   let o ← (git d args stdin env remote : IO _)
@@ -274,9 +286,11 @@ private def runBytes (d : Dirs) (op : String) (args : List String)
 
 /-- Is the `.tl` directory inside a usable git repository? (The override /
     repo-less case has no ref transport — the caller reports `no-upstream`.) -/
-def inGitRepo (d : Dirs) : IO Bool := do
-  let o ← git d ["rev-parse", "--git-dir"]
-  return o.exitCode == 0
+def inGitRepo (d : Dirs) : TlM Bool := do
+  let o ← gitRead d "directory" ["rev-parse", "--git-dir"] [("LC_ALL", some "C")]
+  if o.exitCode == 0 then return true
+  if outsideGitRepo o then return false
+  throw (gitErr "rev-parse --git-dir" o)
 
 /-- A captured Git object identity. Its constructor is private: callers must
     resolve a ref once through `pinRef`, then pass this value to tree readers.
@@ -505,6 +519,23 @@ private def casArgs (commit : String) (expectedTip : Option String) : List Strin
   ["update-ref", "refs/tl/log", commit]
     ++ (match expectedTip with | some p => [p] | none => [""])
 
+/-- Git's files backend reports an existing lock on the target ref before the
+    lock holder publishes its new tip. Pin the diagnostic locale and require
+    the target lock path and existing-file error together. -/
+private def refLockContended (stderr : String) : Bool :=
+  let first := (stderr.splitOn "\n").head?.getD ""
+  first.startsWith "fatal: update_ref failed for ref 'refs/tl/log': cannot lock ref 'refs/tl/log': Unable to create '" &&
+    first.endsWith "/refs/tl/log.lock': File exists."
+
+private def updateRefCas (d : Dirs) (commit : String) (expectedTip : Option String) :
+    TlM (Option String) := do
+  let o ← (git d (casArgs commit expectedTip) (env := [("LC_ALL", some "C")]) : IO _)
+  if o.exitCode == 0 then return some commit
+  if o.exitCode == 124 then throw (gitErr "update-ref" o)
+  if refLockContended o.stderr then return none
+  if (← refTip d) != expectedTip then return none
+  throw (gitErr "update-ref" o)
+
 /-- Write `segs` plus the carried-unknown `foreign` entries as the new
     `refs/tl/log` tip with a compare-and-set against `expectedTip` (the value
     the segments and entries were read at), so a concurrent writer is not
@@ -516,29 +547,52 @@ def writeRef (d : Dirs) (segs : List SegmentData) (foreign : List ForeignEntry)
   let _ ← run d "update-ref" (casArgs commit expectedTip)
   return commit
 
-/-- Like `writeRef`, but distinguishes a *lost CAS race* (a sibling moved the
-    ref between the read and this write — `none`, the local-leg retry signal)
-    from a genuine git failure (still thrown). It disambiguates by re-reading
-    the tip after a failed `update-ref`: a tip that no longer equals
-    `expectedTip` was a concurrent move; an unchanged tip means the failure
-    was something else (permissions, a corrupt object store). -/
+/-- Like `writeRef`, but returns `none` to retry if a sibling moved the ref or
+    still holds its lock. Other Git failures are thrown. -/
 def writeRefCas (d : Dirs) (segs : List SegmentData) (foreign : List ForeignEntry)
     (expectedTip : Option String) : TlM (Option String) := do
   let commit ← buildCommit d segs foreign expectedTip.toList
-  let o ← (git d (casArgs commit expectedTip) : IO _)
-  if o.exitCode == 0 then return some commit
-  -- a timeout (exit 124) is a hung git, not a CAS race — surface it as the
-  -- timeout it is rather than re-reading the tip and retrying as a lost race
-  else if o.exitCode == 124 then throw (gitErr "update-ref" o)
-  else if (← refTip d) != expectedTip then return none  -- a sibling moved it: retry
-  else throw (gitErr "update-ref" o)
+  updateRefCas d commit expectedTip
 
 /-! ## Remote transport primitives (ADR-0001 §5) — used by `Tl.Sync.Remote` -/
 
-/-- A `git config --get <key>` value, or `none` if unset. -/
+private def readConfig (d : Dirs) (args : List String) (key : String) :
+    TlM (Option String) := do
+  let op := s!"config '{key}'"
+  let o ← gitRead d op (["config"] ++ args ++ [key]) [("LC_ALL", some "C")]
+  if o.exitCode == 0 then return some o.stdout
+  if o.exitCode == 1 && o.stderr.trimAscii.toString.isEmpty then return none
+  -- With multiple worktrees and no extension, a worktree config scope does
+  -- not exist. Git reports this differently from an unset key.
+  if args.head? == some "--worktree" && o.exitCode == 128 &&
+      o.stderr.startsWith "fatal: --worktree cannot be used with multiple working trees unless the config" then
+    return none
+  throw (gitErr op o)
+
+/-- Identity lookup stays bounded even if the project's timeout config is
+    unavailable. The identity resolver can fall back to the OS identity. -/
+def gitIdentityEmail (dir : Option String) : TlM (Option String) := do
+  let atDir := dir.elim #[] (fun path => #["-C", path])
+  let (code, out, err) ← liftSys (fun e => .mk' .internal
+    s!"cannot read Git identity: {e} — check Git access or set TL_ACTOR")
+    (runBounded { cmd := "git", args := atDir ++ #["config", "--get", "user.email"] }
+      .empty localGitTimeoutMs)
+  if code == 1 then return none
+  if code != 0 then
+    throw (gitErr "config read for 'user.email'" { exitCode := code, stdout := "", stderr := err })
+  let email ← liftSys (fun e => .mk' .internal
+    s!"cannot decode Git identity: {e} — repair user.email or set TL_ACTOR")
+    (IO.ofExcept (decodeGitStdout out))
+  return some email.trimAscii.toString
+
+/-- A `git config --get <key>` value, or `none` if unset. Read failures throw. -/
 def gitConfig (d : Dirs) (key : String) : TlM (Option String) := do
-  let o ← (git d ["config", "--get", key] : IO _)
-  if o.exitCode == 0 then return some o.stdout.trimAscii.toString else return none
+  return (← readConfig d ["--get"] key).map (·.trimAscii.toString)
+
+private def configValues (raw : Option String) : List String :=
+  (raw.getD "").splitOn "\n" |>.filterMap (fun line =>
+    let value := line.trimAscii.toString
+    if value.isEmpty then none else some value)
 
 /-- Set a local `git config <key> <value>`; returns whether it took. -/
 def gitConfigSet (d : Dirs) (key value : String) : TlM Bool := do
@@ -546,8 +600,7 @@ def gitConfigSet (d : Dirs) (key value : String) : TlM Bool := do
   return o.exitCode == 0
 
 /-- Every value of `key` at `scope` (`--global`/`--local`/`--worktree`), in
-    config order — `[]` when unset there or the scope is unavailable (e.g.
-    `--local` outside a repo). Reading a scope directly (not `--get` then
+    config order — `[]` when unset there. Read failures throw. Reading a scope directly (not `--get` then
     `--show-origin`) attributes each value to its scope without ambiguity — the
     primitive `doctor` uses to tell a repo-controlled setting from one a global
     `~/.gitconfig` supplies (the HOME residual, ADR-0012/ADR-0014 T7).
@@ -557,10 +610,7 @@ def gitConfigSet (d : Dirs) (key value : String) : TlM Bool := do
     so a global decoy pushurl added alongside a local one is a real extra push
     target a last-value read would miss. -/
 def gitConfigScopedAll (d : Dirs) (scope key : String) : TlM (List String) := do
-  let o ← (git d ["config", scope, "--includes", "--get-all", key] : IO _)
-  if o.exitCode != 0 then return []
-  return (o.stdout.splitOn "\n").filterMap (fun l =>
-    let t := l.trimAscii.toString; if t.isEmpty then none else some t)
+  return configValues (← readConfig d [scope, "--includes", "--get-all"] key)
 
 /-- Is single-valued `key` (a remote selector or a URL, where git takes the
     last scope to set it) supplied by the *global* scope and not overridden by
@@ -614,8 +664,12 @@ def gitVersion (timeoutMs : Nat := localGitTimeoutMs) : IO (Option (Nat × Nat))
     classification of the filesystem-discovered location — doctor compares
     it against the state root to report a split-brain placement. -/
 def gitToplevel (d : Dirs) : TlM (Option String) := do
-  let o ← (git d ["rev-parse", "--show-toplevel"] : IO _)
-  if o.exitCode == 0 then return some o.stdout.trimAscii.toString else return none
+  let o ← gitRead d "worktree root" ["rev-parse", "--show-toplevel"] [("LC_ALL", some "C")]
+  if o.exitCode == 0 then return some o.stdout.trimAscii.toString
+  if outsideGitRepo o ||
+      (o.exitCode == 128 && o.stderr.startsWith "fatal: this operation must be run in a work tree") then
+    return none
+  throw (gitErr "rev-parse --show-toplevel" o)
 
 /-- True when `d` is inside a *linked* git worktree — its `--git-dir` differs
     from the shared `--git-common-dir`. This is exactly where auto-sync's local
@@ -624,17 +678,20 @@ def gitToplevel (d : Dirs) : TlM (Option String) := do
 def isLinkedWorktree (d : Dirs) : TlM Bool := do
   let some root ← gitToplevel d | return false
   let worktree := { d with base := root }
-  let gd ← (git worktree ["rev-parse", "--git-dir"] : IO _)
-  let gcd ← (git worktree ["rev-parse", "--git-common-dir"] : IO _)
-  if gd.exitCode != 0 || gcd.exitCode != 0 then return false
+  let gd ← gitRead worktree "directory" ["rev-parse", "--git-dir"]
+  let gcd ← gitRead worktree "common directory" ["rev-parse", "--git-common-dir"]
+  if gd.exitCode != 0 then throw (gitErr "rev-parse --git-dir" gd)
+  if gcd.exitCode != 0 then throw (gitErr "rev-parse --git-common-dir" gcd)
   let resolve (out : IO.Process.Output) :=
     IO.FS.realPath (System.FilePath.mk root / out.stdout.trimAscii.toString)
   return (← resolve gd) != (← resolve gcd)
 
 /-- The current branch (`none` on a detached HEAD). -/
 def currentBranch (d : Dirs) : TlM (Option String) := do
-  let o ← (git d ["symbolic-ref", "--short", "-q", "HEAD"] : IO _)
-  if o.exitCode == 0 then return some o.stdout.trimAscii.toString else return none
+  let o ← gitRead d "branch" ["symbolic-ref", "--short", "-q", "HEAD"] [("LC_ALL", some "C")]
+  if o.exitCode == 0 then return some o.stdout.trimAscii.toString
+  if o.exitCode == 1 || outsideGitRepo o then return none
+  throw (gitErr "symbolic-ref HEAD" o)
 
 /-- Does the named remote exist (has a configured URL)? -/
 def remoteExists (d : Dirs) (remote : String) : TlM Bool :=
@@ -643,10 +700,7 @@ def remoteExists (d : Dirs) (remote : String) : TlM Bool :=
 /-- Every merged value of `key` across all scopes, in config order (no scope
     flag ⇒ the effective merged view git itself uses). `[]` when unset. -/
 def gitConfigAll (d : Dirs) (key : String) : TlM (List String) := do
-  let o ← (git d ["config", "--get-all", key] : IO _)
-  if o.exitCode != 0 then return []
-  return (o.stdout.splitOn "\n").filterMap (fun l =>
-    let t := l.trimAscii.toString; if t.isEmpty then none else some t)
+  return configValues (← readConfig d ["--get-all"] key)
 
 /-- The URLs git will *actually push to* for `remote`, after applying every
     `url.<base>.insteadOf` / `url.<base>.pushInsteadOf` rewrite —
@@ -655,8 +709,9 @@ def gitConfigAll (d : Dirs) (key : String) : TlM (List String) := do
     pushes to *every* value, so a rewrite (or an injection) that only moves a
     non-first push URL is invisible to a single-URL `get-url --push`. It
     expands the URLs and exits without contacting the remote, so this stays a
-    local read (`doctor` calls it on the no-network path). `[]` when git fails
-    or the remote is unknown.
+    local read (`doctor` calls it on the no-network path). Read failures throw,
+    including if the configured remote disappears after resolution. A URL
+    equal to the remote name can be a relative filesystem path and is kept.
 
     Compared element-wise against the *raw* configured push targets
     (`gitConfigAll remote.<n>.pushurl`, else `.url`), this is how `doctor`
@@ -665,11 +720,9 @@ def gitConfigAll (d : Dirs) (key : String) : TlM (List String) := do
     a different URL is exactly that redirect, visible without a network
     round-trip. -/
 def effectivePushUrls (d : Dirs) (remote : String) : TlM (List String) := do
-  let o ← (git d ["remote", "get-url", "--push", "--all", remote] : IO _)
-  if o.exitCode != 0 then return []
-  return (o.stdout.splitOn "\n").filterMap (fun l =>
-    let t := l.trimAscii.toString
-    if t.isEmpty || t == remote then none else some t)
+  let o ← gitRead d "push URLs" ["remote", "get-url", "--push", "--all", remote]
+  if o.exitCode != 0 then throw (gitErr "remote get-url" o)
+  return configValues (some o.stdout)
 
 /-- Fetch into an invocation-private ref. `FETCH_HEAD` belongs to ordinary
     Git users too, so it is never read as transport evidence. The private ref
@@ -717,16 +770,11 @@ def fetchRemoteLog (d : Dirs) (remote : String)
 /-- Build the merge commit (tree = `segs` plus the carried-unknown `foreign`
     entries, parents = `parents`) and compare-and-set the local `refs/tl/log`
     to it against `expectedLocalTip`. Returns the oid, or `none` if a
-    concurrent local writer moved the ref (the caller retries — like
-    `writeRefCas`, distinguished from a real failure by re-reading the tip). -/
+    concurrent local writer moved the ref or holds its lock (the caller retries). -/
 def writeRefMergeCas (d : Dirs) (segs : List SegmentData) (foreign : List ForeignEntry)
     (parents : List String) (expectedLocalTip : Option String) : TlM (Option String) := do
   let commit ← buildCommit d segs foreign parents
-  let o ← (git d (casArgs commit expectedLocalTip) : IO _)
-  if o.exitCode == 0 then return some commit
-  else if o.exitCode == 124 then throw (gitErr "update-ref" o)  -- timeout, not a race
-  else if (← refTip d) != expectedLocalTip then return none  -- local race: retry
-  else throw (gitErr "update-ref" o)
+  updateRefCas d commit expectedLocalTip
 
 /-- Push `commit` to the remote's `refs/tl/log`. Returns `true` on success,
     `false` only on a genuine non-fast-forward race (the caller re-fetches and
@@ -753,6 +801,6 @@ def pushRefLog (d : Dirs) (remote : String) (commit : String) : TlM Bool := do
   if rejected then
     return false
   else throw (.mk' .internal
-    s!"git push to '{remote}' failed (exit {o.exitCode}): {(status ++ o.stderr).trimAscii.toString}")
+    s!"git push to '{remote}' failed (exit {o.exitCode}): {(status ++ o.stderr).trimAscii.toString} — check remote access and any server-side hooks, then retry `tl sync`")
 
 end Tl.Sync

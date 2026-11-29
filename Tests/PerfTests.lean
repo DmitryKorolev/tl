@@ -338,11 +338,7 @@ def perfTests : IO (List Outcome) := do
     -- `AMap.find` / O(E) edge-filter, so rendering N rows was Θ(N²)/Θ(N·E). A
     -- revert to a raw accessor turns this row quadratic and the ratio jumps.
     -- reps sized so the small scale clears ratioRow's 30ms floor (de-masked).
-    let v : Tl.Cli.View :=
-      { dirs := ⟨"", ".tl"⟩, loaded, now := synthNow, replica := none,
-        rollup, present, edges, pedges := pe, prov := provenanceMap loaded.ops,
-        idx := Tl.Cli.ViewIndex.of s.data rollup present edges pe
-                 (provenanceMap loaded.ops) s.edges.adds.toList s.edges.removed.toList }
+    let v := Tl.Cli.View.ofLoaded ⟨"", ".tl"⟩ loaded synthNow none
     let row ← bench 1200 (fun _ =>
       present.foldl (fun acc i =>
         acc + (v.issueData i).priorityOf.val + (v.effStatus i).value.toNat

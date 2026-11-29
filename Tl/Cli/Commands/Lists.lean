@@ -580,11 +580,13 @@ def cmdReady (dirOverride : Option String) (limit : Nat) (skipBad : Bool) (sync 
   -- --sync. A successful sync makes it clean (ahead 0, lastSync now ⇒ none); a
   -- failed --sync leaves genuine staleness, so it must still surface in
   -- data.staleness (agents read the field; humans also get the degrade note).
-  let advisory ← (do pure (stalenessMsg (← syncPostureOf d) v.now))
+  let advisory ← try pure (stalenessMsg (← syncPostureOf d) v.now)
+    catch e => pure (some s!"could not check sync posture: {sanitizeSingle e.message}")
+  let noun := if ranked.length == 1 then "issue" else "issues"
   let r : Style → String := fun st =>
     (match advisory with | some a => st.paint "33" s!"({a})" ++ "\n" | none => "")
       ++ (listRender v capped ranked.length
-            s!"Ready: {ranked.length} issue(s) with no active blockers{suffix}"
+            s!"Ready: {ranked.length} {noun} with no active blockers{suffix}"
             (if suffix.isEmpty then "nothing is ready"
              else s!"nothing is ready{suffix}")) st
   let data := (listPayload "items" ranked.length (capped.map (issueRow v))).setObjVal!
@@ -683,7 +685,7 @@ def cmdList (dirOverride : Option String) (limit : Nat) (tree showAll skipBad : 
         pred := fun i => match staleWindow with
           | none => false
           | some w => (v.issueData i).statusOf == .InProgress
-              && match (v.provFor i).claimedAt with
+              && match (v.provFor i).claimedAt (v.issueData i) with
                  | some h => v.now > claimStaleDeadlineMs h w
                  | none => false },
       { active := !wantStatuses.isEmpty, bypassClosedGate := true
@@ -703,31 +705,32 @@ def cmdList (dirOverride : Option String) (limit : Nat) (tree showAll skipBad : 
   -- are preserved, with the filter clause appended to each.
   -- the values are untrusted (assignee/label are free text); sanitize every echoed
   -- token so no control/ANSI byte reaches the footer (Tl/Cli/Sanitize.lean contract)
-  let facets :=
+  let filterClauses :=
     [("status", parsed.statusArgs), ("label", parsed.labels),
      ("assignee", parsed.assignees), ("priority", parsed.priorityArgs)]
   let extras := if blocked then ["blocked"] else []
-  let suffix := filterSuffix facets extras
+  let suffix := filterSuffix filterClauses extras
   let anyFilter := !suffix.isEmpty
   -- the zero-result line names the filter too (parity with `ready`): with a
   -- typo'd facet value a bare "no issues" cannot be told apart from an empty
   -- backlog, so the empty line says which filter produced nothing. It also
   -- carries `--deferred`/`--stale`, which name themselves in the headlines
   -- below but have no headline to appear in when nothing matched.
-  let emptySuffix := filterSuffix facets (extras ++
+  let emptySuffix := filterSuffix filterClauses (extras ++
     (if deferred then ["deferred"] else []) ++
     parsed.staleArg.elim [] (fun window => [s!"stale {window}"]))
   let emptyLine := if emptySuffix.isEmpty then "no issues" else s!"no issues{emptySuffix}"
   let count := visible.length
   let noun := if count == 1 then "issue" else "issues"
+  let claimNoun := if count == 1 then "claim" else "claims"
   let summary :=
     if deferred then
-      s!"{visible.length} deferred issue(s) (open, deferred until a future time){suffix}"
+      s!"{count} deferred {noun} (open, deferred until a future time){suffix}"
     else if parsed.staleArg.isSome then
-      s!"{visible.length} stale claim(s) (in progress, older than the --stale window){suffix}"
+      s!"{count} stale {claimNoun} (in progress, older than the --stale window){suffix}"
     else if showAll then s!"Total: {count} {noun} ({openN} open, {inProg} in progress){suffix}"
-    else if !parsed.statusArgs.isEmpty then s!"{visible.length} issue(s){suffix}"
-    else if anyFilter then s!"{visible.length} open issue(s) ({inProg} in progress){suffix}"
+    else if !parsed.statusArgs.isEmpty then s!"{count} {noun}{suffix}"
+    else if anyFilter then s!"{count} open {noun} ({inProg} in progress){suffix}"
     else s!"{count} open {noun} ({inProg} in progress) — --all includes closed"
   -- the --json data is the flat items array (the tree is a human browse mode
   -- only — ADR-0017 §2; a recursive JSON shape isn't pinned)

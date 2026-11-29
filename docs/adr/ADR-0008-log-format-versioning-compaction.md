@@ -142,10 +142,11 @@ LWW-register write stamps and its notes-journal add-tags — a `noteAdd` bumps
 it (its stamp is an add-tag), a `noteRemove` does *not* (a tombstone
 materializes the *observed* add-tags, never the remove op's own stamp — the
 disclosed asymmetry), and `labels`/`meta`/edge writes and losing LWW writes
-do not (their stamps are not materialized). `closedAt` = the HLC of the `close` that set the
-current terminal status (absent once `reopen`ed); `claimedAt` = the HLC of the
-latest `claim`-semantics op (`claim` or `claim --steal`) that is later than
-any `close`/`reopen` of the issue (absent if none) — backs `list --stale`.
+do not (their stamps are not materialized). `closedAt` is the HLC of the winning terminal status write.
+Epic rollup alone has no closure timestamp. `claimedAt` is the HLC of the winning
+in-progress status write when that write is a claim (including `--steal`) and
+backs `list --stale`. Create attribution comes from the earliest create stamp,
+with the actor breaking exact stamp ties.
 `createdAt` (the ready-ordering key, ADR-0004) is read from the issue's
 `create` op at fold time.
 

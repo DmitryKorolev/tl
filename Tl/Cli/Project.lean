@@ -7,13 +7,14 @@ the injected `now`, and this working copy's replica when known. The issue
 object is built here once — scalars by their field-table names, the derived
 projections (`effectiveStatus`, `isEpic`/`ready`/`blocked`/`deferred`), the
 fold-time provenance timestamps (`createdAt` = the create op's HLC;
-`updatedAt` = max over the issue's scalar writes and note additions; `closedAt` absent once
-reopened; `claimedAt` = the latest claim later than any close/reopen), the
+`updatedAt` = max over the issue's scalar writes and note additions; `closedAt` = the winning
+terminal status write; `claimedAt` = the winning status write when it was a claim), the
 `dependencies` edge array with the canonical `parent`, and the `provenance`
 trust block. Omit-empty throughout (ADR-0020), with `provenance.createdBy`
 and `claim.currentAssignee` as the pinned `|null` exceptions.
 -/
 import Tl.Store.Lock
+import Tl.Crdt.MapFold
 import Tl.Format.Ids
 import Tl.Cli.Envelope
 import Tl.Cli.Sanitize
@@ -50,85 +51,83 @@ the full triple, and a projection comparing bare HLCs would disagree with it
 (a closed issue rendered without `closedAt`). Rendered timestamps then take
 the *winning stamp's* HLC. -/
 
-/-- The later of an optional stamp and a new one, by the LWW order. -/
-private def laterStamp : Option Stamp → Stamp → Option Stamp
-  | none, s => some s
-  | some m, s => some (if TotalOrd.le m s then s else m)
+@[instance_reducible] private def reverseCreateOrder : TotalOrd (Stamp × Option String) where
+  le a b := TotalOrd.le b a
+  decLe a b := inferInstanceAs (Decidable (TotalOrd.le b a))
+  le_refl := TotalOrd.le_refl
+  le_trans hab hbc := TotalOrd.le_trans hbc hab
+  le_antisymm hab hba := TotalOrd.le_antisymm hba hab
+  le_total a b := (TotalOrd.le_total a b).symm
 
 structure Prov where
-  /-- The earliest `create` (by stamp order) and its actor. -/
+  /-- Earliest create stamp, with the actor breaking an exact stamp tie. -/
   created : Option (Stamp × Option String) := none
-  lastClose : Option Stamp := none
-  lastReopen : Option Stamp := none
   lastClaim : Option Stamp := none
 
-/-- One pass over the log for one issue's provenance projections. -/
-def provenanceOf (ops : List ParsedOp) (id : IssueId) : Prov := Id.run do
-  let mut pr : Prov := {}
-  -- `updatedAt` is no longer an envelope scan: it is the pinned pure-state
-  -- projection `IssueData.updatedAtStamp` (ADR-0027) — max over the scalar
-  -- registers' stamps and the journal's add-tags — read where it is rendered.
-  for p in ops do
-    let st := p.stamp
-    match p.op with
-    | .create i _ =>
-      if i == id then
-        if pr.created.all (fun (c, _) => decide (TotalOrd.lt st c)) then
-          pr := { pr with created := some (st, p.actor) }
-    | .claim i _ =>
-      if i == id then pr := { pr with lastClaim := laterStamp pr.lastClaim st }
-    | .close i _ =>
-      if i == id then pr := { pr with lastClose := laterStamp pr.lastClose st }
-    | .reopen i =>
-      if i == id then pr := { pr with lastReopen := laterStamp pr.lastReopen st }
-    | _ => pure ()
-  return pr
+private def Prov.merge (a b : Prov) : Prov :=
+  { created := optCombine (@TotalOrd.tmax _ reverseCreateOrder) a.created b.created
+    lastClaim := optCombine TotalOrd.tmax a.lastClaim b.lastClaim }
 
-/-- One pass over the whole log: every issue's provenance at once. The
-    per-id `provenanceOf` rescans the full log per rendered row — O(rows × ops)
-    across a `list`; this map costs one pass and each row one lookup. The
-    per-op arms mirror `provenanceOf` exactly (the property test pins
-    agreement per id). -/
-def provenanceMap (ops : List ParsedOp) : AMap IssueId Prov := Id.run do
-  -- near-linear build: tag each provenance-bearing op with its target, sort
-  -- stably by target (within-target original order preserved — the per-id
-  -- fold below then matches provenanceOf's left-to-right walk exactly), fold
-  -- each adjacent group, and assemble the already-sorted entries. A per-op
-  -- positional map insert would be Θ(ops × issues).
-  let step (pr : Prov) (p : ParsedOp) : Prov :=
-    let st := p.stamp
-    match p.op with
-    | .create _ _ =>
-      if pr.created.all (fun (c, _) => decide (TotalOrd.lt st c))
-      then { pr with created := some (st, p.actor) } else pr
-    | .claim _ _ => { pr with lastClaim := laterStamp pr.lastClaim st }
-    | .close _ _ => { pr with lastClose := laterStamp pr.lastClose st }
-    | .reopen _ => { pr with lastReopen := laterStamp pr.lastReopen st }
-    | _ => pr
-  let target (p : ParsedOp) : Option IssueId :=
-    match p.op with
-    | .create i _ | .update i _ | .claim i _ | .close i _
-    | .reopen i | .defer i _ | .undefer i => some i
-    | _ => none
-  let tagged := ops.filterMap (fun p => (target p).map (·, p))
-  let sorted := tagged.mergeSort (fun a b => decide (TotalOrd.le a.1 b.1))
-  -- one fold over the sorted pairs: accumulate the current group's Prov,
-  -- emit it when the target changes (completed groups in ascending order)
-  let folded := sorted.foldl (fun acc (j, q) =>
-    match acc with
-    | none => some (j, step {} q, ([] : List (IssueId × Prov)))
-    | some (i, pr, done) =>
-      if j == i then some (i, step pr q, done)
-      else some (j, step {} q, (i, pr) :: done)) none
-  let entries := match folded with
-    | none => []
-    | some (i, pr, done) => ((i, pr) :: done).reverse
-  match AMap.ofAscList? entries with
-  | some m => m
-  | none =>
-    -- unreachable (the entries come out of a sort, grouped to distinct keys);
-    -- the fallback is the slow-but-correct per-op build, never a wrong map
-    entries.foldl (fun m (i, pr) => m.insert i pr) AMap.empty
+private theorem Prov.merge_comm (a b : Prov) : a.merge b = b.merge a := by
+  cases a
+  cases b
+  unfold Prov.merge
+  rw [optCombine_comm (@TotalOrd.tmax_comm _ reverseCreateOrder),
+    optCombine_comm (@TotalOrd.tmax_comm Stamp _)]
+
+private theorem Prov.merge_assoc (a b c : Prov) :
+    (a.merge b).merge c = a.merge (b.merge c) := by
+  cases a
+  cases b
+  cases c
+  unfold Prov.merge
+  rw [optCombine_assoc (@TotalOrd.tmax_assoc _ reverseCreateOrder),
+    optCombine_assoc (@TotalOrd.tmax_assoc Stamp _)]
+
+private def provenanceWrite (p : ParsedOp) : Option (IssueId × Prov) :=
+  match p.op with
+  | .create i _ => some (i, { created := some (p.stamp, p.actor) })
+  | .claim i _ => some (i, { lastClaim := some p.stamp })
+  | _ => none
+
+private def provenanceStep (id : IssueId) (current : Prov) (p : ParsedOp) : Prov :=
+  match provenanceWrite p with
+  | some (target, delta) => if target == id then current.merge delta else current
+  | none => current
+
+/-- One pass over the log for one issue's provenance. -/
+def provenanceOf (ops : List ParsedOp) (id : IssueId) : Prov :=
+  ops.foldl (provenanceStep id) {}
+
+/-- The create and claim provenance for a fixed set of operations is independent
+    of the order in which replicas supply them. -/
+theorem provenanceOf_perm {ops other : List ParsedOp} (h : ops.Perm other) (id : IssueId) :
+    provenanceOf ops id = provenanceOf other id := by
+  unfold provenanceOf
+  apply h.foldl_eq'
+  intro x _ y _ z
+  unfold provenanceStep
+  split <;> split <;> try rfl
+  repeat' first | split | rfl
+  rw [Prov.merge_assoc, Prov.merge_assoc]
+  congr 1
+  exact Prov.merge_comm _ _
+
+/-- Group the provenance writes by issue and combine each group in one
+    canonical, sort-and-collapse pass. -/
+def provenanceMap (ops : List ParsedOp) : AMap IssueId Prov :=
+  AMap.ofEntries Prov.merge (ops.filterMap provenanceWrite)
+
+/-- The batched provenance map used by the CLI is invariant under operation
+    permutation, including its attribution for exact create-stamp ties. -/
+theorem provenanceMap_perm {ops other : List ParsedOp} (h : ops.Perm other) :
+    provenanceMap ops = provenanceMap other := by
+  apply AMap.ext
+  intro id
+  unfold provenanceMap
+  rw [AMap.ofEntries_find Prov.merge_comm Prov.merge_assoc,
+    AMap.ofEntries_find Prov.merge_comm Prov.merge_assoc]
+  exact AMap.combFold_perm Prov.merge_comm Prov.merge_assoc (h.filterMap _) none
 
 /-- One issue's provenance from the batched map (absent ⇒ no ops touched it). -/
 def provOf (m : AMap IssueId Prov) (i : IssueId) : Prov := (m.find i).getD {}
@@ -227,6 +226,7 @@ def ViewIndex.of (data : AMap IssueId IssueData) (rollup : AMap IssueId Status)
 
 /-- A command's read view. -/
 structure View where
+  private mk ::
   dirs : Dirs
   loaded : Loaded
   now : Nat
@@ -321,7 +321,7 @@ theorem View.rollup_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
     this block whose bridge is a kernel refinement (`State.parentEdgesFast_eq`)
     rather than `rfl`. `prov` is derived from the loaded op log rather than from
     the state, so its bridge names those ops and goes no further: that
-    `provenanceMap` mirrors the per-row `provenanceOf` arm for arm is pinned by
+    `provenanceMap` mirrors the per-row `provenanceOf` merge for merge is pinned by
     a property row in `Tests/CliTests.lean`, not by a theorem, and this bridge
     does not supply it. -/
 theorem View.present_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
@@ -444,11 +444,14 @@ def View.blocked (v : View) (i : IssueId) : Bool :=
 /-- `deferredOf s v.now i` — open with a future `deferUntil`, status/defer hashed. -/
 def View.deferred (v : View) (i : IssueId) : Bool :=
   deferredAt (v.issueData i) v.now
-/-- `duplicateOf s i` via the data hash — the stored `duplicate-of` target. -/
-def View.duplicateOf (v : View) (i : IssueId) : Option IssueId :=
-  match ((v.issueData i).metadata.find "duplicate-of").bind (·.value) with
+private def duplicateTarget (data : IssueData) : Option IssueId :=
+  match (data.metadata.find "duplicate-of").bind (·.value) with
   | some (some val) => if validId val then some val else none
   | _ => none
+
+/-- `duplicateOf s i` via the data hash — the stored `duplicate-of` target. -/
+def View.duplicateOf (v : View) (i : IssueId) : Option IssueId :=
+  duplicateTarget (v.issueData i)
 /-- The greatest surviving (live) add-tag of an edge, via the edge-tag and
     edge-tombstone hashes — the hoisted twin of the kernel `State.maxLiveTag`
     (`= v.state.maxLiveTag e`, `View.maxTag_eq`): `edgeTags[e]?.getD ∅ =
@@ -462,20 +465,40 @@ def Prov.createdAt (pr : Prov) : Option Nat := pr.created.map (·.1.hlc)
 def Prov.createdBy (pr : Prov) : Option String := pr.created.bind (·.2)
 def Prov.createdReplica (pr : Prov) : Option Nat := pr.created.map (·.1.replica)
 
-/-- `closedAt` — absent once reopened (ADR-0008); the close wins exactly when
-    it beats every reopen in the stamp order, mirroring the LWW state. -/
-def Prov.closedAt (pr : Prov) : Option Nat := do
-  let c ← pr.lastClose
-  if pr.lastReopen.all (fun r => decide (TotalOrd.lt r c)) then some c.hlc else none
+/-- Time of the winning terminal status write. An epic's derived rollup has
+    no status write of its own and therefore no closure timestamp. -/
+def statusClosedAt (data : IssueData) : Option Nat :=
+  match data.status with
+  | some (stamp, status) => if status.closed then some stamp.hlc else none
+  | none => none
 
-/-- `claimedAt` — the latest claim later (in stamp order) than any
-    close/reopen (ADR-0008). -/
-def Prov.claimedAt (pr : Prov) : Option Nat := do
-  let c ← pr.lastClaim
-  if pr.lastClose.all (fun x => decide (TotalOrd.lt x c))
-      && pr.lastReopen.all (fun x => decide (TotalOrd.lt x c)) then
-    some c.hlc
-  else none
+/-- Time of the winning status write when that write was a claim. -/
+def Prov.claimedAt (pr : Prov) (data : IssueData) : Option Nat :=
+  match data.status, pr.lastClaim with
+  | some (winner, .InProgress), some claim =>
+    if claim = winner then some winner.hlc else none
+  | _, _ => none
+
+theorem statusClosedAt_present_iff (data : IssueData) :
+    (statusClosedAt data).isSome = true ↔ data.statusOf.closed = true := by
+  unfold statusClosedAt IssueData.statusOf Reg.value
+  cases data.status with
+  | none => rfl
+  | some entry =>
+    obtain ⟨stamp, status⟩ := entry
+    cases status <;> rfl
+
+theorem Prov.claimedAt_eq_some_iff (pr : Prov) (data : IssueData) (hlc : Nat) :
+    pr.claimedAt data = some hlc ↔
+      ∃ stamp, data.status = some (stamp, .InProgress) ∧
+        pr.lastClaim = some stamp ∧ stamp.hlc = hlc := by
+  unfold Prov.claimedAt
+  cases data.status with
+  | none => simp only [reduceCtorEq, false_and, exists_false]
+  | some entry =>
+    obtain ⟨winner, status⟩ := entry
+    cases status <;> cases pr.lastClaim <;> simp_all [Option.some.injEq, Prod.mk.injEq]
+
 
 /-! ## Derived booleans (vision §states) -/
 
@@ -665,9 +688,7 @@ private def metaJson (d : IssueData) : Json :=
 
 /-- The stored `duplicate-of` target (bare), if any. -/
 def duplicateOf (s : State) (i : IssueId) : Option IssueId :=
-  match ((s.issueData i).metadata.find "duplicate-of").bind (·.value) with
-  | some (some v) => if validId v then some v else none
-  | _ => none
+  duplicateTarget (s.issueData i)
 
 /-! ## The issue objects (ADR-0003/0020) -/
 
@@ -703,8 +724,8 @@ def issueObj (v : View) (i : IssueId) : Json :=
     ++ optField "parent" ((canonicalParentE v i).map (Json.str ∘ displayId))
     ++ optField "createdAt" (pr.createdAt.map (Json.str ∘ hlcIso))
     ++ optField "updatedAt" ((d.updatedAtStamp).map (fun st => Json.str (hlcIso st.hlc)))
-    ++ optField "closedAt" (pr.closedAt.map (Json.str ∘ hlcIso))
-    ++ optField "claimedAt" (pr.claimedAt.map (Json.str ∘ hlcIso))
+    ++ optField "closedAt" ((statusClosedAt d).map (Json.str ∘ hlcIso))
+    ++ optField "claimedAt" ((pr.claimedAt d).map (Json.str ∘ hlcIso))
     ++ [("provenance", Json.mkObj <|
           -- an `import:source` meta marks an imported issue (ADR-0005); else native
           [("source", Json.str (match (d.metadata.find "import:source").bind (·.value) with

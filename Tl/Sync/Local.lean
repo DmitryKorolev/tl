@@ -239,7 +239,7 @@ private def maxAttempts : Nat := 8
 private def reconcile (d : Dirs) (held : RefreshLock d) (ownReplica : Option String)
     (localSegs : List SegmentData) (beforeCas : TlM Unit) (usePublishMarker : Bool) : Nat → TlM LocalOutcome
   | 0 => throw (.mk' .internal
-      "sync: refs/tl/log kept moving under concurrent writers — retry `tl sync`")
+      "sync: concurrent writers kept refs/tl/log locked or moving — let the other writer finish, then retry `tl sync`")
   | fuel + 1 => do
     let pinned ← pinLogRef d
     let tip := pinned.map (·.oid)

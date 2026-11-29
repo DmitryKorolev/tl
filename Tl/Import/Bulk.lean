@@ -29,8 +29,8 @@ open Tl.Hash
 open Lean (Json)
 
 /-- A parsed import record (ADR-0005 §the import format). Only `sourceId`/`title`
-    are required; the rest carry the documented defaults. `meta` already folds in
-    unknown keys (`import:<k>`) and the source ref (`ext:<tag>`). -/
+    are required. `metaKv` holds explicit metadata and unknown keys
+    (`import:<k>`); the seed builder adds the source markers. -/
 structure ImportRecord where
   sourceId : String
   title : Title
@@ -224,6 +224,19 @@ private def optInstantField (j : Json) (sid k : String) : Option Nat × List Str
     | none => (none, [s!"import record {sid}: \"{k}\" ('{s}') is not a canonical ISO-8601 UTC instant — assigned a deterministic fallback time"])
   | .ok _ => (none, [s!"import record {sid}: \"{k}\" is not a string — assigned a deterministic fallback time"])
 
+/-- Accept nonnegative integers regardless of their JSON number spelling. -/
+private def wholePriority (n : Lean.JsonNumber) : Option Nat :=
+  if n.mantissa < 0 then none
+  else if n.mantissa == 0 then some 0
+  else
+    let magnitude := n.mantissa.natAbs
+    -- A compact JSON exponent can exceed the entire source's byte budget.
+    -- Compare against log2 first so an impossible divisor is never built.
+    if n.exponent > magnitude.log2 then none
+    else
+      let divisor := 10 ^ n.exponent
+      if magnitude % divisor == 0 then some (magnitude / divisor) else none
+
 /-- A `List String` field (labels / blockedBy / related): absent ⇒ `[]`; a
     non-array, or a non-string element, is malformed. -/
 private def strListField (j : Json) (sid k : String) : Except Tl.Error (List String) :=
@@ -266,8 +279,8 @@ def parseRecord (line : String) : Except Tl.Error (ImportRecord × List String) 
   -- priority: accept natural numbers and clamp above 4 with a disclosure (ADR-0002)
   let priority : Fin 5 ← match (j.getObjVal? "priority").toOption with
     | none | some Json.null => pure ⟨2, by decide⟩
-    | some (Json.num _) =>
-      match ((j.getObjVal? "priority").bind (·.getNat?)).toOption with
+    | some (Json.num n) =>
+      match wholePriority n with
       | some p =>
         if h : p ≤ 4 then pure ⟨p, Nat.lt_succ_of_le h⟩
         else do
@@ -382,6 +395,41 @@ theorem seedMetadata_lookup_reserved (tag : SourceTag) (r : ImportRecord) (key v
   · exact (List.mergeSort_perm _ _).mem_iff.mpr
       (List.mem_append_left _ keyMem)
 
+/-- Report each supplied metadata value that is replaced by a reserved value.
+    A matching supplied value survives and needs no disclosure. -/
+def reservedMetadataCollisions (tag : SourceTag) (r : ImportRecord) : List String :=
+  (reservedMetadata tag r).filterMap fun (key, value) =>
+    if r.metaKv.any (fun (k, supplied) => k == key && supplied != value) then some key
+    else none
+
+theorem reservedMetadataCollisions_mem_iff (tag : SourceTag) (r : ImportRecord) (key : String) :
+    key ∈ reservedMetadataCollisions tag r ↔
+      ∃ value, (key, value) ∈ reservedMetadata tag r ∧
+        ∃ supplied, (key, supplied) ∈ r.metaKv ∧ supplied ≠ value := by
+  rw [reservedMetadataCollisions, List.mem_filterMap]
+  constructor
+  · rintro ⟨⟨reservedKey, value⟩, reserved, kept⟩
+    change (if r.metaKv.any (fun (k, raw) => k == reservedKey && raw != value)
+      then some reservedKey else none) = some key at kept
+    split at kept
+    · rename_i differs
+      have keyEq := Option.some.inj kept
+      subst reservedKey
+      obtain ⟨⟨suppliedKey, supplied⟩, suppliedMem, test⟩ :=
+        List.any_eq_true.mp differs
+      simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at test
+      obtain ⟨suppliedKeyEq, differentValue⟩ := test
+      subst suppliedKey
+      exact ⟨value, reserved, supplied, suppliedMem, differentValue⟩
+    · cases kept
+  · rintro ⟨value, reserved, supplied, suppliedMem, differentValue⟩
+    refine ⟨(key, value), reserved, ?_⟩
+    have differs : r.metaKv.any (fun (k, raw) => k == key && raw != value) = true :=
+      List.any_eq_true.mpr ⟨(key, supplied), suppliedMem, by
+        simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne, true_and]
+        exact differentValue⟩
+    exact ite_eq_left differs
+
 private def missingDuplicate (present : Std.HashSet String) (r : ImportRecord) :=
   r.duplicateOf.filter (fun id => !present.contains id)
 
@@ -402,6 +450,27 @@ theorem missing_duplicate_target_omitted (tag : SourceTag) (r : ImportRecord)
   intro pair h
   rw [bne_comm]
   exact (List.mem_filter.mp h).2
+
+theorem present_duplicate_target_kept (tag : SourceTag) (r : ImportRecord)
+    (present : Std.HashSet String) (target : String) (field : r.duplicateOf = some target)
+    (found : present.contains target = true) :
+    (resolvedSeedMetadata tag r present).lookup "duplicate-of" =
+      some (some (importIssueId tag target)) := by
+  simp only [resolvedSeedMetadata, missingDuplicate, field, Option.filter, found,
+    Bool.not_true, Option.isSome_none, Bool.false_eq_true, ite_false]
+  apply seedMetadata_lookup_reserved
+  simp only [reservedMetadata, field, Option.toList_some, List.map_cons, List.map_nil,
+    List.cons_append, List.nil_append, List.lookup_cons]
+  have neq : ("duplicate-of" == s!"ext:{tag}") = false := by
+    apply beq_eq_false_iff_ne.mpr
+    intro h
+    have first := congrArg (fun s : String => s.toList.head?) h
+    change ("duplicate-of" : String).toList.head? =
+      (("ext:" : String) ++ toString tag).toList.head? at first
+    rw [String.toList_append] at first
+    exact (by decide : ¬ (some 'd' : Option Char) = some 'e') first
+  rw [neq]
+  rfl
 
 private def distinctLoop (seen : Std.HashSet String) (acc : List String) : List String → List String
   | [] => acc.reverse
@@ -431,6 +500,56 @@ def distinctValues (values : List String) := distinctLoop {} [] values
 
 theorem distinctValues_nodup (values : List String) : (distinctValues values).Nodup :=
   distinctLoop_nodup values _ [] List.nodup_nil (fun _ h => False.elim (List.not_mem_nil h))
+
+private theorem distinctLoop_mem (values : List String) (seen : Std.HashSet String)
+    (acc : List String) (x : String) (consistent : ∀ y, y ∈ seen ↔ y ∈ acc) :
+    x ∈ distinctLoop seen acc values ↔ x ∈ acc ∨ x ∈ values := by
+  induction values generalizing seen acc with
+  | nil => simp only [distinctLoop, List.mem_reverse, List.not_mem_nil, or_false]
+  | cons value rest ih =>
+    unfold distinctLoop
+    split
+    · rename_i found
+      have held := (consistent value).mp found
+      rw [ih seen acc consistent, List.mem_cons]
+      constructor
+      · exact fun h => h.elim Or.inl (fun tail => Or.inr (Or.inr tail))
+      · rintro (already | eq | tail)
+        · exact Or.inl already
+        · exact Or.inl (eq ▸ held)
+        · exact Or.inr tail
+    · rw [ih (seen.insert value) (value :: acc)]
+      · simp only [List.mem_cons]
+        exact ⟨fun h => h.elim (fun p => p.elim (fun e => Or.inr (Or.inl e)) Or.inl)
+            (fun p => Or.inr (Or.inr p)),
+          fun h => h.elim (fun p => Or.inl (Or.inr p))
+            (fun p => p.elim (fun e => Or.inl (Or.inl e)) Or.inr)⟩
+      · intro y
+        rw [Std.HashSet.mem_insert, List.mem_cons, consistent y]
+        rw [beq_iff_eq]
+        exact or_congr (Iff.intro Eq.symm Eq.symm) Iff.rfl
+
+theorem distinctValues_mem_iff (values : List String) (x : String) :
+    x ∈ distinctValues values ↔ x ∈ values := by
+  unfold distinctValues
+  rw [distinctLoop_mem values ∅ [] x (fun _ => by
+    simp only [Std.HashSet.not_mem_empty, List.not_mem_nil])]
+  simp only [List.not_mem_nil, false_or]
+
+private theorem distinctLoop_sublist (values : List String) (seen : Std.HashSet String)
+    (acc : List String) : (distinctLoop seen acc values).Sublist (acc.reverse ++ values) := by
+  induction values generalizing seen acc with
+  | nil => simpa only [distinctLoop, List.append_nil] using List.Sublist.refl acc.reverse
+  | cons value rest ih =>
+    unfold distinctLoop
+    split
+    · exact (ih seen acc).trans ((List.Sublist.refl rest).cons value |>.append_left acc.reverse)
+    · simpa only [List.reverse_cons, List.append_assoc, List.singleton_append] using
+        ih (seen.insert value) (value :: acc)
+
+theorem distinctValues_sublist (values : List String) :
+    (distinctValues values).Sublist values :=
+  distinctLoop_sublist values ∅ []
 
 /-- Build the seed op-log for parsed records (ADR-0005 §seed op-log). Records are
     ordered by source file and then source id (the stable ordinal for fallback timestamps); ids,
@@ -492,6 +611,8 @@ def buildSeed (opts : ImportOptions) (records : List (String × ImportRecord))
     let metaPairs := resolvedSeedMetadata tag r present
     let metaOps := metaPairs.map (fun (k, v) =>
       parsedLine (.metaSet id k v) (stamp s!"meta:{k}" (packHlc createMs 0)) actor)
+    let metaDisc := (reservedMetadataCollisions tag r).map fun key =>
+      s!"import record {r.sourceId}: supplied metadata '{key}' was overridden by reserved import metadata — rename the source field to keep its value"
     -- disclose the assignee edge cases rather than silently dropping/inventing one
     let mut lifeDisc : List String := []
     match r.status with
@@ -603,7 +724,7 @@ holds; supply createdAt ≤ claimedAt ≤ closedAt to keep the source instant"]
         edgeOps := edgeOps ++ [parsedLine (.relate e) (stamp s!"related:{rel}" (packHlc createMs 0)) actor]
       else edgeDisc := edgeDisc ++ [s!"import record {r.sourceId}: related '{rel}' is not in the import — edge skipped"]
     (createOp :: (metaOps ++ claimOps ++ closeOps ++ noteOps ++ labelOps ++ edgeOps),
-     edgeDisc ++ lifeDisc ++ timeDisc))
+     metaDisc ++ edgeDisc ++ lifeDisc ++ timeDisc))
   let lines := perRecord.flatMap (·.1)
   let edgeDiscs := perRecord.flatMap (·.2)
   { segmentReplica := replicaId, lines, issueCount := ordered.length,
@@ -681,6 +802,9 @@ private def jnumB (n : Nat) : Json := Json.num ⟨Int.ofNat n, 0⟩
 def BoundViolation.toJson (v : BoundViolation) : Json :=
   Json.mkObj [("record", Json.str v.record), ("field", Json.str v.field),
               ("actual", jnumB v.actual), ("limit", jnumB v.limit)]
+
+private def BoundViolation.subject (v : BoundViolation) : String :=
+  if v.field == "sourceTag" then "--source tag" else s!"record {v.record}"
 
 /-- The granular bounds one record violates (empty when clean). Byte sizes are
     UTF-8; the meta count is pre-dedup incl. derived keys, the edge count is
@@ -801,13 +925,13 @@ def checkBounds (opts : ImportOptions) (records : List (String × ImportRecord))
     .ok cycleDisc
   else if opts.allowLarge then
     let indiv := (violations.take 200).map (fun v =>
-      s!"import record {v.record}: {v.detail} — imported verbatim (--allow-large); tl stores it uncapped, only rendering truncates")
+      s!"import {v.subject}: {v.detail} — imported verbatim (--allow-large); tl stores it uncapped, only rendering truncates")
     let tail := if violations.length > 200 then
         [s!"import: and {violations.length - 200} more field(s) over a bound, imported verbatim (--allow-large)"]
       else []
     .ok (cycleDisc ++ indiv ++ tail)
   else
-    let shown := (violations.take 3).map (fun v => s!"record {v.record} {v.detail}")
+    let shown := (violations.take 3).map (fun v => s!"{v.subject} {v.detail}")
     let more := if violations.length > 3 then s!"; and {violations.length - 3} more" else ""
     .error {
       code := .forceRequired,

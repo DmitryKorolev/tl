@@ -153,7 +153,7 @@ def cmdClaim (dirOverride : Option String) (tok : String) (actor : String)
       | none => .error (.mk' .usage <| cfgBadMsg.getD
           s!"{displayId i} is claimed by {holder}; --steal needs a staleness window — pass --stale <duration> (e.g. 1h) or set `git config tl.staleAfter`")
       | some w =>
-        match (provenanceOf ctx.loaded.ops i).claimedAt with
+        match (provenanceOf ctx.loaded.ops i).claimedAt (ctx.loaded.state.issueData i) with
         | none => .error (notClaimable
             s!"{displayId i} is claimed by {holder} but carries no claim timestamp to age — claim something from `tl ready`")
         | some claimedHlc =>

@@ -15,7 +15,7 @@ filter, not provenance — ADR-0013 actor/assignee split.)
 -/
 import Tl.Cli.Project
 import Tl.Format.Fields
-import Tl.Sync.Ref  -- `runBounded`: a hung git-config/hostname must not wedge a verb
+import Tl.Sync.Ref
 
 namespace Tl.Cli
 
@@ -92,13 +92,9 @@ private def fallbackActor (repoDir : Option String) : IO String := do
   -- the read: a hung credential/exec helper (a config `include` firing one) or an
   -- NFS-hung dir must not wedge a mutating verb — on timeout/error we fall through
   -- the ADR-0013 chain (5s, like the local-git bound).
-  let cArgs := match repoDir with | some p => #["-C", p] | none => #[]
-  let git ← (Tl.Sync.runBounded
-      { cmd := "git", args := cArgs ++ #["config", "--get", "user.email"] } ByteArray.empty 5000).toBaseIO
-  if let .ok (0, outBytes, _) := git then
-    if let some s := String.fromUTF8? outBytes then
-      let email := s.trimAscii.toString
-      if !email.isEmpty then return email
+  let git ← (Tl.Sync.gitIdentityEmail repoDir).run
+  if let .ok (some email) := git then
+    if !email.isEmpty then return email
   let user := (← IO.getEnv "USER").getD ((← IO.getEnv "LOGNAME").getD "unknown")
   let host ← (Tl.Sync.runBounded { cmd := "hostname", args := #[] } ByteArray.empty 5000).toBaseIO
   let mut hostname := "localhost"

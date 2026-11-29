@@ -58,6 +58,13 @@ out of shared claim and note attribution.
    operations that can fail. Don't validate after the fact what a type can
    forbid up front.
 
+When fixing a confirmed defect, search for the same failure pattern in sibling
+paths and record the checked scope in the task note. State both directions of a
+landmark claim when the contract requires both exclusion and preservation. Derive
+display fields from the kernel value they describe, or prove that they agree.
+Read Git outside the transport module through typed readers. Preserve the
+distinction between an unset value and a failed read in callers and tests.
+
 ## Build & validate
 
 - `lake build` — compiles and verifies all proofs. A green build proves the

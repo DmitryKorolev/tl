@@ -52,6 +52,8 @@ Only `id` and `title` are required. A title must contain a non-whitespace
 character. An optional `slug` uses the local write grammar from ADR-0007
 and becomes the issue's lookup handle. Edge endpoints reference other records'
 `id`s. The importer preserves unknown keys in `meta` under `import:<key>`.
+A reserved import key takes precedence over an explicit or unknown source
+field. The import discloses any differing supplied value that was replaced.
 
 The format deliberately mirrors tl's own model, so the mapping is direct —
 there is no per-tracker translation table in the importer. Mapping a specific
@@ -67,9 +69,9 @@ once before import.
   general `ext:<system>` convention, ADR-0002), plus `import:source = <source>`
   so the JSON projection marks `provenance.source = "imported"` (ADR-0003).
 - For a record that is `done`/`cancelled` or `in_progress`, the importer also
-  emits a `close`/`claim` op stamped with `closedAt`/`claimedAt` — because
-  `closedAt`/`claimedAt` read the HLC of the `close`/`claim` op, not the
-  `create` (ADR-0008); a lone terminal-status `create` would leave them absent.
+  emits a `close`/`claim` op stamped with `closedAt`/`claimedAt`. The
+  displayed closure time comes from the terminal status write, and the
+  displayed claim time comes from the winning claim (ADR-0008).
   `closeResolution` sets the resolution (`done`→`status=done`;
   `cancelled`/`duplicate`→`status=cancelled`, `duplicateOf` recorded via the
   `duplicate-of` meta key). A structured duplicate target absent from the input is skipped and disclosed, including when ordinary metadata supplies the same key. A present target on a record without duplicate resolution is preserved with a disclosure. A duplicate resolution with no target is also preserved and disclosed. Repeated labels and repeated entries in an edge list emit one operation per distinct value.

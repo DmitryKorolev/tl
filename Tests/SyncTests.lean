@@ -113,7 +113,7 @@ def syncRefTests : IO (List Outcome) := do
   let linked ← runTl (isLinkedWorktree { d with base := sub.toString })
   o := o ++ [check "a main worktree subdirectory is classified as main" (linked.toOption == some false)]
   -- inside a repo; an empty repo has no ref yet
-  o := o ++ [check "inGitRepo true inside a repo" (← inGitRepo d)]
+  o := o ++ [check "inGitRepo true inside a repo" (match ← runTl (inGitRepo d) with | .ok true => true | _ => false)]
   o := o ++ [match ← runTl (refTip d) with
     | .ok none => { name := "refTip is none before any write", passed := true }
     | .ok (some t) => { name := "refTip none before write", passed := false, msg := s!"got {t}" }
@@ -172,7 +172,8 @@ def syncRefTests : IO (List Outcome) := do
   -- outside any repo: inGitRepo is false (the no-upstream case the caller maps)
   let bare ← IO.FS.createTempDir
   o := o ++ [check "inGitRepo false outside a repo"
-    (!(← inGitRepo { base := bare.toString, tlRel := ".tl" }))]
+    (match ← runTl (inGitRepo { base := bare.toString, tlRel := ".tl" }) with
+     | .ok false => true | _ => false)]
   return o
 
 /-- Read a file's bytes, `none` if absent. -/
@@ -533,6 +534,13 @@ def syncTimeoutTests : IO (List Outcome) := do
     [check "tl.gitTimeoutMs git-config overrides the local bound" (lo == 7777) s!"lo={lo}",
      check "tl.gitRemoteTimeoutMs git-config overrides the remote bound" (re == 88888) s!"re={re}",
      check "unset config falls back to the built-in defaults" (lo2 == 5000 && re2 == 30000) s!"lo2={lo2} re2={re2}"]
+  let _ ← IO.Process.output {cmd := "git", args :=
+    #["-C", plainRepo.base, "config", "tl.gitTimeoutMs", "5s"]}
+  let malformed ← (readTimeoutsUncached plainRepo).toBaseIO
+  o := o ++ [check "malformed timeout is a corrective error instead of the unset default"
+    (match malformed with
+     | .error e => (toString e).contains "invalid tl.gitTimeoutMs"
+     | .ok _ => false)]
   IO.FS.writeFile (System.FilePath.mk plainRepo.base / ".git/config") "[invalid"
   let badConfig ← (readTimeoutsUncached plainRepo).toBaseIO
   o := o ++ [check "failed timeout configuration reads give a corrective error"
@@ -982,6 +990,70 @@ def syncCasRetryForeignTests : IO (List Outcome) := do
     | .error e => { name := "remote CAS retry carries foreign", passed := false, msg := e.message }]
   return o
 
+/-- A writer holding the ref lock can leave the expected tip unchanged.
+    Exercise both reconciliation loops with Git's actual files backend. -/
+def syncHeldRefLockTests : IO (List Outcome) := do
+  let mut rows := []
+  let rid := (Tl.Clock.Replica.ofNat 1).id
+  for remote in [false, true] do
+    for release in [true, false] do
+      let d ← if remote then (do let (d, _) ← repoWithRemote; pure d) else gitRepo
+      let base := System.FilePath.mk d.base
+      let log := base / ".tl" / "log"
+      IO.FS.createDirAll log
+      IO.FS.createDirAll (base / ".tl" / "local")
+      let seed := "{\"seed\":1}\n"
+      let tip ← runTl (writeRef d [seg rid seed] [] none)
+      IO.FS.writeFile (log / s!"{rid}.jsonl") (seed ++ "{\"local\":2}\n")
+      let lock := base / ".git" / "refs" / "tl" / "log.lock"
+      IO.FS.writeFile lock ""
+      let attempts ← IO.mkRef 0
+      let beforeCas : TlM Unit := do
+        let n ← attempts.modifyGet (fun n => (n, n + 1))
+        if release && n == 1 then IO.FS.removeFile lock
+      let outcome ← runTl do
+        if remote then
+          let result ← syncRemote d (beforeCas := beforeCas)
+          return result.pushed
+        else
+          let result ← syncLocal d (some rid) (beforeCas := beforeCas)
+          return result.published
+      let n ← attempts.get
+      let finalTip ← runTl (refTip d)
+      let detail := match outcome with
+        | .ok published => toString published
+        | .error e => e.message
+      rows := rows ++ [check s!"held ref lock (remote={remote}, release={release})"
+        (match outcome, tip, finalTip with
+         | .ok true, .ok old, .ok (some current) => release && n == 2 && old != current
+         | .error e, .ok old, .ok (some current) =>
+           !release && n == (if remote then 2 else 8) && old == current &&
+             e.message.contains "locked or moving"
+         | _, _, _ => false)
+        s!"attempts={n}, result={detail}"]
+      if ← lock.pathExists then IO.FS.removeFile lock
+  let d ← gitRepo
+  let seed := [seg rid "{\"seed\":1}\n"]
+  let initial ← runTl (writeRef d seed [] none)
+  let hooks := System.FilePath.mk d.base / "fixture-hooks"
+  let hook := hooks / "reference-transaction"
+  IO.FS.createDirAll hooks
+  IO.FS.writeFile hook "#!/bin/sh\n[ \"$1\" != prepared ]\n"
+  let executable ← IO.Process.output {cmd := "chmod", args := #["0700", hook.toString]}
+  let configured ← IO.Process.output {cmd := "git", args :=
+    #["-C", d.base, "config", "core.hooksPath", hooks.toString]}
+  let rejected ← runTl do
+    let old ← refTip d
+    writeRefCas d seed [] old
+  let finalTip ← runTl (refTip d)
+  rows := rows ++ [check "a rejected ref transaction with an unchanged tip is an error"
+    (executable.exitCode == 0 && configured.exitCode == 0 &&
+      match initial, rejected, finalTip with
+      | .ok old, .error e, .ok (some current) =>
+        old == current && e.code == .internal && e.message.contains "ref updates aborted by hook"
+      | _, _, _ => false)]
+  return rows
+
 /-- A foreign-only difference is a deliberate no-op (ADR-0008): equal
     segments with differing carried-unknown entries build no commit, push
     nothing, pull nothing, and delete nothing on either side — a stable
@@ -1324,7 +1396,7 @@ def syncInheritedPipeTests : IO (List Outcome) := do
 
 def syncTests : IO (List Outcome) := do
   return syncMergeTests ++ syncMergeCanonicalProp ++ (← syncRefTests) ++ (← syncLocalTests)
-    ++ (← syncRefreshTests) ++ (← syncRemoteTests) ++ (← syncTimeoutTests)
+    ++ (← syncRefreshTests) ++ (← syncRemoteTests) ++ (← syncTimeoutTests) ++ (← syncHeldRefLockTests)
     ++ (← syncRecoveryTests) ++ (← syncInheritedPipeTests)
     ++ (← syncSnapshotTests) ++ (← syncFetchIsolationTests)
     ++ (← syncEnvScrubTests)

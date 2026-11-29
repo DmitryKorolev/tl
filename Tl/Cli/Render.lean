@@ -358,7 +358,7 @@ def styledShow (st : Style) (v : View) (i : IssueId)
   match pr.createdAt with | some h => prov := prov ++ [s!"created:  {hlcIso h}"] | none => pure ()
   match d.updatedAtStamp with
     | some st => prov := prov ++ [s!"updated:  {hlcIso st.hlc}"] | none => pure ()
-  match pr.closedAt with | some h => prov := prov ++ [s!"closed:   {hlcIso h}"] | none => pure ()
+  match statusClosedAt d with | some h => prov := prov ++ [s!"closed:   {hlcIso h}"] | none => pure ()
   match d.closeResolution.value.getD none with
     | some r => prov := prov ++ [s!"resolution: {resolutionWire r}"] | none => pure ()
   match d.deferUntilOf with | some t => prov := prov ++ [s!"deferred until: {Time.isoOfEpochMs t}"] | none => pure ()

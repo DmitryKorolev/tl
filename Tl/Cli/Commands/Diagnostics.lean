@@ -103,7 +103,7 @@ structure ExternalPushConfig where
     mitigation. -/
 def gitRoutingRow (routingVars : List String) (stateRoot : String)
     (toplevel : Option String) (rewrite : Option RemoteRewrite)
-    (external : List ExternalPushConfig) : Json × Bool :=
+    (external : List ExternalPushConfig) (urlError : Option String := none) : Json × Bool :=
   let mismatch := toplevel.elim false (· != stateRoot)
   let msgs :=
     (if routingVars.isEmpty then [] else
@@ -117,6 +117,7 @@ def gitRoutingRow (routingVars : List String) (stateRoot : String)
         | none => [])
     ++ (if external.isEmpty then [] else
         [s!"your push destination is set by global git config (~/.gitconfig), not this repository: {String.intercalate ", " (external.map (fun e => s!"{e.key}={e.value}"))} — `tl sync` follows it; if you did not configure this, an inherited or hostile HOME is redirecting your task log (tl cannot scrub HOME without breaking credentials — set these keys in the repo, or run under a HOME you control)"])
+    ++ urlError.toList.map (fun message => s!"could not check effective push URLs: {message}")
   (Json.mkObj <|
     [("name", Json.str "gitRouting"),
      ("status", Json.str (if msgs.isEmpty then "ok" else "warn")),
@@ -214,30 +215,34 @@ def cmdDoctor (dirOverride : Option String) (sync : Bool) : TlM CmdOut := do
   -- amended). Unset ⇒ no stale verdict at all, so the row is omitted; set but
   -- unparseable ⇒ a row that teaches the format. A claim is stale when its
   -- issue is still InProgress and the claim is older than the window.
-  let staleCfg ← Tl.Sync.gitConfig d "tl.staleAfter"
-  let staleRows : List (Json × Bool) := match staleCfg with
-    | none => []
-    | some raw =>
-      match Time.parseDurationMs? raw with
-      | none =>
-        [(Json.mkObj
-           [("name", Json.str "staleClaims"), ("status", Json.str "warn"),
-            ("message", Json.str s!"git config tl.staleAfter='{sanitizeSingle raw}' is not a valid duration — set e.g. 1h, 45m, or 24h")], false)]
-      | some w =>
-        let stale := v.present.filter (fun i =>
-          (v.issueData i).statusOf == .InProgress
-            && match (v.provFor i).claimedAt with
-               | some h => now > claimStaleDeadlineMs h w
-               | none => false)
-        [(Json.mkObj <|
-           [("name", Json.str "staleClaims"),
-            ("status", Json.str (if stale.isEmpty then "ok" else "warn")),
-            ("window", Json.str raw),
-            ("count", jnum stale.length)]
-           ++ (if stale.isEmpty then [] else
-               [("ids", Json.arr (stale.map (Lean.Json.str ∘ displayId)).toArray),
-                -- the next-step the signal otherwise dead-ends on (ADR-0013)
-                ("message", Json.str s!"{stale.length} claim(s) stale past {raw} — take one over with `tl claim <id> --steal`, or check with the holder")]), false)]
+  let staleRows : List (Json × Bool) ← try
+    let staleCfg ← Tl.Sync.gitConfig d "tl.staleAfter"
+    pure (match staleCfg with
+      | none => []
+      | some raw =>
+        match Time.parseDurationMs? raw with
+        | none =>
+          [(Json.mkObj
+             [("name", Json.str "staleClaims"), ("status", Json.str "warn"),
+              ("message", Json.str s!"git config tl.staleAfter='{sanitizeSingle raw}' is not a valid duration — set e.g. 1h, 45m, or 24h")], false)]
+        | some w =>
+          let stale := v.present.filter (fun i =>
+            (v.issueData i).statusOf == .InProgress
+              && match (v.provFor i).claimedAt (v.issueData i) with
+                 | some h => now > claimStaleDeadlineMs h w
+                 | none => false)
+          [(Json.mkObj <|
+             [("name", Json.str "staleClaims"),
+              ("status", Json.str (if stale.isEmpty then "ok" else "warn")),
+              ("window", Json.str raw),
+              ("count", jnum stale.length)]
+             ++ (if stale.isEmpty then [] else
+                 [("ids", Json.arr (stale.map (Lean.Json.str ∘ displayId)).toArray),
+                  -- the next-step the signal otherwise dead-ends on (ADR-0013)
+                  ("message", Json.str s!"{stale.length} claim(s) stale past {raw} — take one over with `tl claim <id> --steal`, or check with the holder")]), false)])
+  catch e =>
+    pure [(Json.mkObj [("name", Json.str "staleClaims"), ("status", Json.str "warn"),
+      ("message", Json.str s!"could not check stale claims: {sanitizeSingle e.message}")], false)]
   -- clock skew (ADR-0007): foreign ops dated beyond the window are deferred
   -- (held back) until wall-clock catches up — never fatal (convergent and
   -- self-healing). The lead is over both accepted and deferred ops (a deferred
@@ -258,42 +263,46 @@ def cmdDoctor (dirOverride : Option String) (sync : Bool) : TlM CmdOut := do
   -- sync posture (ADR-0011 §2): local only — no remote contact unless `--sync`
   -- just ran a `tl sync`. upstream/lastSync/ahead from git config + the marker;
   -- the live behind-count is `doctor --sync`'s job (sync then read).
-  let posture ← syncPostureOf d
-  -- No `behind` field: it cannot be observed without a fetch, and a --sync
-  -- reconcile converges it to 0 — so it would only ever be null/0, never a real
-  -- count. Report `ahead` (local unsynced ops) + lastSync always, and what a
-  -- --sync reconcile did (reconciled/pushed/pulled) when it ran.
-  let warnSync := posture.upstream.isSome &&
-    (syncErr.isSome || (synced.isNone && (posture.lastSyncMs.isNone || posture.ahead > 0)))
-  let syncMsg :=
-    match posture.upstream with
-    | none => "no remote configured — sharing is local/stealth only"
-    | some name =>
-      match syncErr with
-      | some err => s!"tried to reconcile with '{name}' but it failed ({err}) — showing local posture; run `tl sync`"
-      | none =>
-        match synced with
-        | some r =>
-          if !r.ran then s!"reconciled locally; remote '{name}' not configured for this branch"
-          else s!"reconciled with '{name}': " ++ (if r.pushed then "pushed" else "nothing to push")
-                 ++ (if r.pulled then ", pulled remote changes" else "")
+  let syncRow ← try
+    let posture ← syncPostureOf d
+    -- No `behind` field: it cannot be observed without a fetch, and a --sync
+    -- reconcile converges it to 0 — so it would only ever be null/0, never a real
+    -- count. Report `ahead` (local unsynced ops) + lastSync always, and what a
+    -- --sync reconcile did (reconciled/pushed/pulled) when it ran.
+    let warnSync := posture.upstream.isSome &&
+      (syncErr.isSome || (synced.isNone && (posture.lastSyncMs.isNone || posture.ahead > 0)))
+    let syncMsg :=
+      match posture.upstream with
+      | none => "no remote configured — sharing is local/stealth only"
+      | some name =>
+        match syncErr with
+        | some err => s!"tried to reconcile with '{name}' but it failed ({err}) — showing local posture; run `tl sync`"
         | none =>
-          match posture.lastSyncMs with
-          | none => s!"remote '{name}' configured but never synced — run `tl sync`"
-          | some ms =>
-            if posture.ahead > 0 then s!"{posture.ahead} local op(s) not yet synced — run `tl sync`"
-            else s!"up to date as of the last sync ({Time.isoOfEpochMs ms})"
-  let syncRow := (Json.mkObj <|
-    [("name", Json.str "sync"),
-     ("status", Json.str (if warnSync then "warn" else "ok")),
-     ("upstream", posture.upstream.elim Json.null Json.str),
-     ("lastSync", posture.lastSyncMs.elim Json.null (fun ms => Json.str (Time.isoOfEpochMs ms))),
-     ("ahead", jnum posture.ahead)]
-    ++ (match synced with
-        | some r => [("reconciled", Json.bool true), ("pushed", Json.bool r.pushed),
-                     ("pulled", Json.bool r.pulled)]
-        | none => [])
-    ++ [("message", Json.str syncMsg)], false)
+          match synced with
+          | some r =>
+            if !r.ran then s!"reconciled locally; remote '{name}' not configured for this branch"
+            else s!"reconciled with '{name}': " ++ (if r.pushed then "pushed" else "nothing to push")
+                   ++ (if r.pulled then ", pulled remote changes" else "")
+          | none =>
+            match posture.lastSyncMs with
+            | none => s!"remote '{name}' configured but never synced — run `tl sync`"
+            | some ms =>
+              if posture.ahead > 0 then s!"{posture.ahead} local op(s) not yet synced — run `tl sync`"
+              else s!"up to date as of the last sync ({Time.isoOfEpochMs ms})"
+    pure (Json.mkObj <|
+      [("name", Json.str "sync"),
+       ("status", Json.str (if warnSync then "warn" else "ok")),
+       ("upstream", posture.upstream.elim Json.null Json.str),
+       ("lastSync", posture.lastSyncMs.elim Json.null (fun ms => Json.str (Time.isoOfEpochMs ms))),
+       ("ahead", jnum posture.ahead)]
+      ++ (match synced with
+          | some r => [("reconciled", Json.bool true), ("pushed", Json.bool r.pushed),
+                       ("pulled", Json.bool r.pulled)]
+          | none => [])
+      ++ [("message", Json.str syncMsg)], false)
+  catch e =>
+    pure (Json.mkObj [("name", Json.str "sync"), ("status", Json.str "warn"),
+      ("message", Json.str s!"could not check sync posture: {sanitizeSingle e.message}")], false)
   -- Inspect the current pinned tip. An interrupted refresh can leave the
   -- previous marker intact, even though that marker's lines are all on disk.
   let refMarkRow ← try
@@ -360,9 +369,9 @@ def cmdDoctor (dirOverride : Option String) (sync : Bool) : TlM CmdOut := do
       -- or its URL injected wholesale from ~/.gitconfig (tl.remote /
       -- remote.<n>.url / .pushurl), which redirects the push with no URL
       -- rewrite at all — a rewrite-only check would report ok.
-      let (rewrite, external) ← (do
+      let (rewrite, external, urlError) ← (do
         match ← Tl.Sync.resolveRemote d with
-        | none => pure (none, [])
+        | none => pure (none, [], none)
         | some remote =>
           -- rewrite: compare EVERY raw push target against what git resolves
           -- it to (both lists in config order; git pushes to every pushurl, so
@@ -373,9 +382,14 @@ def cmdDoctor (dirOverride : Option String) (sync : Bool) : TlM CmdOut := do
           let hasPushurl := !allPushurl.isEmpty
           let rawPush ← if hasPushurl then pure allPushurl
                         else Tl.Sync.gitConfigAll d s!"remote.{remote}.url"
-          let effPush ← Tl.Sync.effectivePushUrls d remote
-          let rewrite := (rawPush.zip effPush).find? (fun p => p.1 != p.2)
-            |>.map (fun p => ({ remote, configured := p.1, effective := p.2 } : RemoteRewrite))
+          -- Git versions that cannot expand a remote defined only in the
+          -- global scope can still provide its configuration origin below.
+          let (rewrite, urlError) ← try
+            let effPush ← Tl.Sync.effectivePushUrls d remote
+            let rewrite := (rawPush.zip effPush).find? (fun p => p.1 != p.2)
+              |>.map (fun p => ({ remote, configured := p.1, effective := p.2 } : RemoteRewrite))
+            pure (rewrite, none)
+          catch e => pure (none, some (sanitizeSingle e.message))
           -- external: push-destination keys sourced from the global scope,
           -- mirroring resolveRemote's chain — the winning selector (tl.remote,
           -- else branch.<current>.remote; a literal "origin" has no config to
@@ -396,8 +410,8 @@ def cmdDoctor (dirOverride : Option String) (sync : Bool) : TlM CmdOut := do
           let pushurlExt := (← Tl.Sync.gitConfigScopedAll d "--global" s!"remote.{remote}.pushurl").map
             (fun v => ({ key := s!"remote.{remote}.pushurl", value := v } : ExternalPushConfig))
           let urlExt ← if hasPushurl then pure [] else globalOf s!"remote.{remote}.url"
-          pure (rewrite, selectorExt ++ pushurlExt ++ urlExt))
-      pure (gitRoutingRow present stateRoot top rewrite external)
+          pure (rewrite, selectorExt ++ pushurlExt ++ urlExt, urlError))
+      pure (gitRoutingRow present stateRoot top rewrite external urlError)
     catch e =>
       pure (Json.mkObj [("name", Json.str "gitRouting"), ("status", Json.str "warn"),
                         ("message", Json.str s!"could not check git routing: {e.message}")], false)
