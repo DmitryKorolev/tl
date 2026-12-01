@@ -1098,6 +1098,21 @@ cross-entity rule a merge could break is a total function of state, not a
 write-time guard — ADR-0003), and prove the pure core, test the shell, name the
 rest as a carried assumption (ADR-0004 / overview Trusted).
 
+### Review regressions
+
+| Failure pattern | Evidence in CI |
+|---|---|
+| A Git read failure masquerades as missing configuration or clean routing | `gitEnvMatrixRows` in [Tests/CliTests.lean](../Tests/CliTests.lean) drives the public sync and doctor paths through a failing or timed-out read. [Tests/VerifyLoadedTests.lean](../Tests/VerifyLoadedTests.lean) inspects stored production declarations for direct references to Lean's process entry points or the generic runner outside `Tl.Sync.Ref`. |
+| A held ref lock looks like a permanent failure | `syncHeldRefLockTests` in [Tests/SyncTests.lean](../Tests/SyncTests.lean) covers retry, exhaustion, and unrelated ref-transaction failure. |
+| A timestamp outlives the status write that set it | `cliConsistencyTests` exercises merged lifecycle writes. `statusClosedAt_present_iff`, `Prov.claimedAt_eq_some_iff`, and the provenance permutation landmarks pin the projections and convergence. |
+| A transform can drop valid input and still satisfy its safety claim | The import landmarks pin both the missing and present duplicate-target outcomes, along with deduplicated membership, uniqueness, and sublist order. `cliReviewRegressionTests` covers metadata collision disclosures and the values users read. |
+| A sibling display or filter path diverges | The CLI tests assert singular and plural summaries and exercise stale and assignee facets through command dispatch. `syncForeignEntryTests` checks the conflict pick in both input orders. |
+
+The process boundary check covers the product's direct references, including
+calls inside first-party wrappers. Release tooling and tests launch their own
+fixture and administrative processes. The check uses compiled constant names
+and makes no inference about commands launched inside dependencies.
+
 ### Completion explanation
 
 `Tl/Kernel/Why.lean` defines `WhyKind`/`WhyLink` and the indexed `whyLinksH`

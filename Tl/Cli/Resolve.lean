@@ -96,7 +96,7 @@ private def fallbackActor (repoDir : Option String) : IO String := do
   if let .ok (some email) := git then
     if !email.isEmpty then return email
   let user := (← IO.getEnv "USER").getD ((← IO.getEnv "LOGNAME").getD "unknown")
-  let host ← (Tl.Sync.runBounded { cmd := "hostname", args := #[] } ByteArray.empty 5000).toBaseIO
+  let host ← Tl.Sync.hostnameOutput.toBaseIO
   let mut hostname := "localhost"
   if let .ok (0, outBytes, _) := host then
     if let some s := String.fromUTF8? outBytes then

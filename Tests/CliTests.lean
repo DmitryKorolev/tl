@@ -1239,6 +1239,24 @@ private def gitEnvMatrixRows (exe : System.FilePath) : IO (List Outcome) := do
   o := o ++ [check "the actor fallback ignores GIT_DIR (reads the discovered repo)"
     ((logged.stdout.splitOn "discovered@example.test").length > 1
       && (logged.stdout.splitOn "routed@example.test").length == 1) logged.stdout]
+  git x ["config", "user.email", ""]
+  let hostTools := tmp / "actor-tools"
+  IO.FS.createDirAll hostTools
+  let hostname := hostTools / "hostname"
+  IO.FS.writeFile hostname "#!/bin/sh\n[ -z \"$TL_TEST_HOST_FAIL\" ] || exit 1\nprintf 'fixture-host\\n'\n"
+  let mode ← IO.Process.output {cmd := "chmod", args := #["0700", hostname.toString]}
+  unless mode.exitCode == 0 do throw (IO.userError "could not prepare the hostname fixture")
+  let inheritedPath := (← IO.getEnv "PATH").getD ""
+  for hostUnavailable in [false, true] do
+    let result ← spawn ["create", "actor hostname probe", "--json"]
+      [("TL_ACTOR", none), ("USER", some "fixture-user"),
+       ("PATH", some (hostTools.toString ++ ":" ++ inheritedPath)),
+       ("TL_TEST_HOST_FAIL", if hostUnavailable then some "1" else none)] (some x)
+    let actor := (Json.parse result.stdout).toOption.bind (fun json =>
+      (jGet json "data").bind (fun data => (jGet data "provenance").bind (jStr · "createdBy")))
+    let expected := if hostUnavailable then "fixture-user@localhost" else "fixture-user@fixture-host"
+    o := o ++ [check s!"actor uses the bounded hostname fallback (unavailable={hostUnavailable})"
+      (result.exitCode == 0 && actor == some expected) result.stdout]
   -- (16) the CARRIED RESIDUAL, pinned honestly (ADR-0012 Consequences /
   --      ADR-0014 T7): HOME cannot be scrubbed — it locates ~/.gitconfig,
   --      ~/.git-credentials and ~/.ssh, so unsetting it would break every

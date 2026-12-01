@@ -20,6 +20,17 @@ private def hasNamePrefix (prefixName : Name)
     (entries : Std.HashMap Name ConstantInfo) : Bool :=
   entries.toList.any fun (name, _) => Name.isPrefixOf prefixName name
 
+/-- Check resolved constants in stored declarations. This also sees a raw
+    call through a first-party wrapper when it inspects the wrapper's body. -/
+private def rawProcessReferences (env : Environment) (modules : Array Name) :
+    Array (Name × Name) :=
+  let entryPoints := #[`IO.Process.spawn, `IO.Process.output, `IO.Process.run,
+    `Tl.Sync.runBounded]
+  (declarationNamesOf env modules).flatMap fun caller =>
+    (env.find? caller).elim #[] fun info =>
+      (axiomEdges info).filterMap fun callee =>
+        if entryPoints.contains callee then some (caller, callee) else none
+
 /-- A module's direct imports as *written*, parsed from its own source header by
     Lean's own header parser.
 
@@ -77,6 +88,10 @@ private unsafe def verifyLoadedTestsRequired (sysroot : System.FilePath) :
   let imported := modulesInEnvironment env #[`Verify.Report, `Verify.Policy, `Absent.Module]
   let projectModules ← projectModulesIn env
   let productionModules ← production.projectModules
+  let rawOutsideTransport := rawProcessReferences production.env
+    (productionModules.filter (· != `Tl.Sync.Ref))
+  let transportReferences := rawProcessReferences production.env #[`Tl.Sync.Ref]
+  let toolchainReferences := rawProcessReferences env #[`Lean.Util.Path, `Init.System.IO]
   -- This must go through `observeEnvironment`, not manually compose its
   -- helpers: it pins the production wiring from replay closure through
   -- `propagatedAxioms` into each reported declaration. Injected audit findings
@@ -174,6 +189,16 @@ private unsafe def verifyLoadedTestsRequired (sysroot : System.FilePath) :
       replayConstantsError? (← mkEmptyEnvironment)
         ((replayClosure env #[``False, ``True.intro]).insert info.name info)
   return [
+    check "production uses typed process readers outside Tl.Sync.Ref"
+      rawOutsideTransport.isEmpty
+      (String.intercalate "\n" (rawOutsideTransport.toList.map fun (caller, callee) =>
+        s!"{caller} directly uses {callee}. Use a typed process reader from Tl.Sync.Ref.")),
+    check "stored process audit detects the raw spawn and generic runner in the transport"
+      (transportReferences.contains (`Tl.Sync.runBounded, `IO.Process.spawn) &&
+        transportReferences.contains (`Tl.Sync.gitIdentityEmail, `Tl.Sync.runBounded)),
+    check "stored process audit detects Lean's convenience process entry points"
+      (toolchainReferences.contains (`Lean.findSysroot, `IO.Process.run) &&
+        toolchainReferences.contains (`IO.Process.run, `IO.Process.output)),
     check "Lean's kernel-checking bypass still accepts a forged proof of False"
       forged.toOption.isSome
       (match forged with | .error e => e | .ok _ => ""),

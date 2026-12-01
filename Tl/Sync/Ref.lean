@@ -585,6 +585,11 @@ def gitIdentityEmail (dir : Option String) : TlM (Option String) := do
     (IO.ofExcept (decodeGitStdout out))
   return some email.trimAscii.toString
 
+/-- Run the fixed hostname lookup used by the actor fallback, with the same
+    short deadline as local Git reads. The caller owns the fallback identity. -/
+def hostnameOutput : IO (UInt32 × ByteArray × String) :=
+  runBounded { cmd := "hostname" } .empty localGitTimeoutMs
+
 /-- A `git config --get <key>` value, or `none` if unset. Read failures throw. -/
 def gitConfig (d : Dirs) (key : String) : TlM (Option String) := do
   return (← readConfig d ["--get"] key).map (·.trimAscii.toString)

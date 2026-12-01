@@ -64,6 +64,9 @@ landmark claim when the contract requires both exclusion and preservation. Deriv
 display fields from the kernel value they describe, or prove that they agree.
 Read Git outside the transport module through typed readers. Preserve the
 distinction between an unset value and a failed read in callers and tests.
+The loaded-environment test enforces the direct process boundary for the
+product. The [review regression register](docs/codebase-map.md#review-regressions)
+names the tests and proofs that protect these paths.
 
 ## Build & validate
 
