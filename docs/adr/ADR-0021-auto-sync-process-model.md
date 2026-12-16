@@ -64,6 +64,9 @@ re-derive on its own sync. So an auto-sync failure (ref contention surviving the
 CAS-retry, a read-only filesystem, a hardened-path refusal) is **swallowed and
 surfaced as a non-fatal note** (stderr, or a `--json` field), **never** a
 non-zero exit. A write command's exit code is independent of auto-sync.
+If Git refuses to write an object or the shared ref because of filesystem
+permissions, the note confirms the local write and directs the user to run
+`tl sync --local` in the same worktree from a session with Git write access.
 
 ### 5. On/off — the `tl.autosync` git config
 

@@ -29,11 +29,11 @@ def remoteSyncNotice (remote : String) : String :=
 initialize syncProgressSink : IO.Ref (String → IO Unit) ←
   IO.mkRef (fun remote => IO.eprintln s!"tl: {sanitizeSingle (remoteSyncNotice remote)}")
 
-/-- A full `tl sync` (local leg, the remote leg in a git repo, then a second
-    local leg to absorb the remote's additions), recording the last-sync marker
-    so `doctor`/`ready` never contact the remote themselves (ADR-0016). Shared by
-    `cmdSync` and the `--sync` flag. -/
-def performSync (d : Dirs) : TlM (Tl.Sync.LocalOutcome × Tl.Sync.RemoteOutcome × List String) := do
+/-- Reconcile with the local ref. In full mode, also reconcile with the remote,
+    absorb the remote's additions, and record the last remote sync for
+    `doctor` and `ready` (ADR-0016). Shared by `cmdSync` and the `--sync` flag. -/
+def performSync (d : Dirs) (localOnly : Bool := false) :
+    TlM (Tl.Sync.LocalOutcome × Tl.Sync.RemoteOutcome × List String) := do
   -- stealth (ADR-0001 §7): never publish or push. Explicit `tl sync` fails closed
   -- earlier (`cmdSync`); the best-effort `--sync`/`--verify` brackets funnel here,
   -- so short-circuiting to a no-op note keeps *every* sharing path off the ref and
@@ -44,12 +44,13 @@ def performSync (d : Dirs) : TlM (Tl.Sync.LocalOutcome × Tl.Sync.RemoteOutcome 
             [s!"sync skipped: stealth repo — local-only, never shared (remove `{d.stealthDisplayPath}` to un-stealth)"])
   let own ← loadReplica d
   let ownId := own.map (·.id)
-  let l ← Tl.Sync.syncLocal d ownId
+  -- Only full sync may hydrate promised Git objects in a partial clone.
+  let l ← Tl.Sync.syncLocal d ownId (allowLazyFetch := !localOnly)
   -- announce the remote leg before the (possibly multi-second) network
   -- fetch/push, via the installed `syncProgressSink`. The notice fires only when
   -- a remote resolves; stdout JSON stays a single atomic object (progress is
   -- stderr-only in the default sink).
-  let r ← if l.ran then Tl.Sync.syncRemote d (announce := fun remote => do
+  let r ← if !localOnly && l.ran then Tl.Sync.syncRemote d (announce := fun remote => do
             (← syncProgressSink.get) remote)
           else pure { ran := false, remote := "", pushed := false, pulled := false, tip := none }
   -- a second local leg after a remote that ran materializes what the fetch added
@@ -59,9 +60,9 @@ def performSync (d : Dirs) : TlM (Tl.Sync.LocalOutcome × Tl.Sync.RemoteOutcome 
   -- silently dropped from `absorbed`; disclose a failure (loud-not-silent).
   let (l, pnotes) ← if r.ran then
       (try
-        let l2 ← Tl.Sync.syncLocal d ownId
+        let l2 ← Tl.Sync.syncLocal d ownId (allowLazyFetch := true)
         pure ({ l with absorbed := (l.absorbed ++ l2.absorbed).eraseDups, tip := l2.tip, incomplete := l2.incomplete }, ([] : List String))
-       catch e => pure (l, [s!"reconciled with the remote, but materializing the pulled changes locally failed ({e.message}) — the next read or `tl sync` will catch up"]))
+       catch e => pure (l, [s!"reconciled with the remote, but materializing the pulled changes locally failed ({e.message}) — the next read or `tl sync --local` will catch up"]))
     else pure (l, [])
   -- record last-sync only when the remote leg actually reconciled: lastSync means
   -- "last reconciled with the remote", so a local-only sync (no remote, or a
@@ -137,17 +138,18 @@ def cmdQuarantine (dirOverride : Option String) (rid : String) (line : Nat)
     (ADR-0016 §1: publish the own segment, absorb same-machine siblings), then
     the remote leg (ADR-0001 §5: fetch → union → push) when one is configured.
     The `--json` `data` carries one leg-result object per leg; `remote` is null
-    only outside a git repo, and `{ran:false, reason:"no-upstream"}` when no
-    remote is configured. -/
-def cmdSync (dirOverride : Option String) : TlM CmdOut := do
+    outside a git repo. A skipped remote leg reports `local-only` for an
+    explicit local sync and `no-upstream` when no remote is configured. -/
+def cmdSync (dirOverride : Option String) (localOnly : Bool) : TlM CmdOut := do
   let d ← discover dirOverride
   -- stealth (ADR-0001 §7): fail closed rather than silently no-op, so a stealth
   -- repo never leaks and the user learns how to un-stealth (the `code` is stable).
   if ← isStealth d then
+    let command := if localOnly then "tl sync --local" else "tl sync"
     throw { code := .stealthMode
-            message := s!"this is a stealth repo (`tl init --stealth`): task state is local-only and never shared, so `tl sync` is disabled — to start sharing, remove the stealth marker `{d.stealthDisplayPath}` and run `tl sync` again; the conversion migrates nothing (ids and history are unchanged — see `{d.readmeDisplayPath}`)"
+            message := s!"this is a stealth repo (`tl init --stealth`): task state is local-only and never shared, so sync is disabled — to start sharing, remove the stealth marker `{d.stealthDisplayPath}` and run `{command}`; the conversion migrates nothing (ids and history are unchanged — see `{d.readmeDisplayPath}`)"
             context := [] }
-  let (l, r, pnotes) ← performSync d
+  let (l, r, pnotes) ← performSync d localOnly
   let localLeg : Json :=
     if l.ran then
       Json.mkObj
@@ -162,7 +164,8 @@ def cmdSync (dirOverride : Option String) : TlM CmdOut := do
         [("ran", Json.bool true), ("remote", Json.str r.remote),
          ("pushed", Json.bool r.pushed), ("pulled", Json.bool r.pulled),
          ("tip", r.tip.elim Json.null Json.str)]
-    else Json.mkObj [("ran", Json.bool false), ("reason", Json.str "no-upstream")]
+    else Json.mkObj [("ran", Json.bool false),
+      ("reason", Json.str (if localOnly then "local-only" else "no-upstream"))]
   let data := Json.mkObj [("local", localLeg), ("remote", remoteLeg)]
   let human :=
     if !l.ran then
@@ -172,7 +175,8 @@ def cmdSync (dirOverride : Option String) : TlM CmdOut := do
         (if l.incomplete then "local refresh incomplete" else if l.published then "published your changes" else "already up to date")
         ++ (if l.absorbed.isEmpty then "" else s!"; absorbed {l.absorbed.length} sibling(s)")
       let remotePart :=
-        if !r.ran then "; no remote configured (no-upstream) — shared locally only"
+        if localOnly then "; shared locally only"
+        else if !r.ran then "; no remote configured (no-upstream) — shared locally only"
         else
           let pushed := if r.pushed then "pushed" else "nothing to push"
           let pulled := if r.pulled then ", pulled remote changes" else ""

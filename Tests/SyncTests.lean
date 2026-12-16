@@ -1041,7 +1041,7 @@ def syncHeldRefLockTests : IO (List Outcome) := do
   let hook := hooks / "reference-transaction"
   IO.FS.createDirAll hooks
   -- Git's diagnostic varies by version. Check that the hook's own reason survives.
-  let vetoReason := "fixture refused the prepared transaction"
+  let vetoReason := "Permission denied by project policy"
   IO.FS.writeFile hook
     s!"#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\necho '{vetoReason}' >&2\nexit 1\n"
   let executable ← IO.Process.output {cmd := "chmod", args := #["0700", hook.toString]}
@@ -1058,7 +1058,8 @@ def syncHeldRefLockTests : IO (List Outcome) := do
     (executable.exitCode == 0 && configured.exitCode == 0 &&
       match initial, rejected, finalTip with
       | .ok old, .error e, .ok (some current) =>
-        old == current && e.code == .internal && e.message.contains vetoReason
+        old == current && e.code == .internal && e.message.contains vetoReason &&
+          (gitWritePermissionDiagnostic e).isNone
       | _, _, _ => false)
     s!"result={detail}"]
   return rows

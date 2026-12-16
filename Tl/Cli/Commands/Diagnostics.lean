@@ -327,7 +327,7 @@ def cmdDoctor (dirOverride : Option String) (sync : Bool) : TlM CmdOut := do
            ("staleSegments", jnum stale.length),
            ("message", Json.str (if stale.isEmpty then "on-disk segments contain the inspected ref lines"
              else if own.isNone then Tl.Sync.incompleteRefreshMessage
-             else s!"{stale.length} on-disk segment(s) lack lines from the inspected ref — run `tl sync` to re-materialize"))], false)
+             else s!"{stale.length} on-disk segment(s) lack lines from the inspected ref — run `tl sync --local` to re-materialize"))], false)
     catch e =>
       pure (Json.mkObj [("name", Json.str "refMark"), ("status", Json.str "warn"),
                         ("message", Json.str s!"could not check the refresh marker: {e.message}")], false)

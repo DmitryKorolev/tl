@@ -974,6 +974,44 @@ def cliBinaryTests : IO (List Outcome) := do
       ((listOut.stdout.splitOn "progress from stdin").length > 1) listOut.stdout]
   return o
 
+private def partialCloneRows (tmp a aBare contact : System.FilePath) (anchorId : String)
+    (offlineEnv : List (String × Option String))
+    (spawn : List String → List (String × Option String) → Option System.FilePath → IO IO.Process.Output)
+    (git : System.FilePath → List String → IO Unit)
+    (gitOut : System.FilePath → List String → IO IO.Process.Output) : IO (List Outcome) := do
+  let mut o := []
+  -- A future producer's entry must survive a merge even in a blobless clone.
+  git a ["read-tree", "refs/tl/log"]
+  IO.FS.writeFile (a / "future") "opaque"
+  git a ["add", "future"]
+  let tree ← gitOut a ["write-tree"]
+  let commit ← gitOut a ["-c", "user.name=test", "-c", "user.email=test@example.org",
+    "commit-tree", tree.stdout.trimAscii.toString, "-p", "refs/tl/log", "-m", "future entry"]
+  git a ["push", "origin", commit.stdout.trimAscii.toString ++ ":refs/tl/log"]
+  git aBare ["config", "uploadpack.allowFilter", "true"]
+  for prefetch in [false, true] do
+    let client := tmp / s!"partial-{prefetch}"
+    git tmp ["init", "-q", client.toString]
+    let initialized ← spawn ["init"] [] (some client)
+    let pending ← spawn ["create", "force a merge", "--json"] [] (some client)
+    git client ["remote", "add", "origin", "file://" ++ aBare.toString]
+    git client ["config", "remote.origin.promisor", "true"]
+    git client ["config", "remote.origin.partialclonefilter", "blob:none"]
+    if prefetch then
+      git client ["fetch", "--filter=blob:none", "origin", "refs/tl/log:refs/tl/log"]
+      let offline ← spawn ["sync", "--local", "--json"] offlineEnv (some client)
+      o := o ++ [check "local sync refuses to hydrate missing promised blobs"
+        (offline.exitCode == 1 && offline.stdout.contains "\"code\":\"internal\"" &&
+          !(← contact.pathExists)) offline.stdout]
+    let online ← spawn ["sync", "--json"] [] (some client)
+    let shown ← spawn ["show", anchorId, "--json"] [] (some client)
+    let carried ← gitOut client ["show", "refs/tl/log:future"]
+    o := o ++ [check s!"full sync hydrates promised blobs (existing local ref: {prefetch})"
+      (initialized.exitCode == 0 && pending.exitCode == 0 && online.exitCode == 0 &&
+        shown.exitCode == 0 && carried.exitCode == 0 && carried.stdout == "opaque" &&
+        shown.stdout.contains "publication recovery anchor") s!"{online.stdout}\n{shown.stdout}"]
+  return o
+
 /-- The ADR-0012 environment scrub, end to end against the compiled binary:
     for each routing / config-injection class an inherited hostile variable
     must neither redirect any git subprocess off the filesystem-discovered
@@ -1150,6 +1188,14 @@ private def gitEnvMatrixRows (exe : System.FilePath) : IO (List Outcome) := do
     [check "non-git state under GIT_DIR syncs as repo-less (remote null)"
        (s11.exitCode == 0 && (s11.stdout.splitOn "\"remote\":null").length > 1) s11.stdout,
      check "non-git state under GIT_DIR left victim B untouched" (!(← hasTlRef b))]
+  let localOnly ← spawn ["sync", "--local", "--json"] [] (some plain)
+  let noTracker ← spawn ["sync", "--local", "--json"] [] (some b)
+  o := o ++
+    [check "local sync outside Git reports that neither leg ran"
+       (localOnly.exitCode == 0 && localOnly.stdout.contains "\"local\":{\"ran\":false}" &&
+         localOnly.stdout.contains "\"remote\":null") localOnly.stdout,
+     check "local sync without a tracker returns no-project"
+       (noTracker.exitCode == 3 && noTracker.stdout.contains "\"code\":\"no-project\"") noTracker.stdout]
   -- … and `git init` around the same state later just starts sharing
   -- (ADR-0001 §4: no migration)
   git tmp ["init", "-q", plain.toString]
@@ -1171,6 +1217,10 @@ private def gitEnvMatrixRows (exe : System.FilePath) : IO (List Outcome) := do
   let s12 ← spawn ["sync", "--json"] [("GIT_DIR", some bGitDir)] (some st)
   o := o ++ [check "stealth sync fails closed (stealth-mode) even under GIT_DIR"
     (s12.exitCode == 12) s12.stdout]
+  let stealthLocal ← spawn ["sync", "--local", "--json"] [] (some st)
+  o := o ++ [check "local sync in stealth refuses to publish"
+    (stealthLocal.exitCode == 12 && stealthLocal.stdout.contains "\"code\":\"stealth-mode\"" &&
+      !(← hasTlRef st)) stealthLocal.stdout]
   IO.FS.removeFile (st / ".tl" / "local" / "stealth")
   let s12b ← spawn ["sync", "--json"] [("GIT_DIR", some bGitDir)] (some st)
   o := o ++
@@ -1457,17 +1507,49 @@ private def gitEnvMatrixRows (exe : System.FilePath) : IO (List Outcome) := do
   o := o ++
     [check "an injected branch.<current>.remote selector is flagged"
        (s19.exitCode == 0 && (s19.stdout.splitOn s!"branch.{curBranch}.remote").length > 1) s19.stdout]
-  -- Selectively break Git reads in the actual public commands. Every other
-  -- command is delegated, including the bootstrap read of the timeout budget.
+  -- Inject failures at the Git subprocess boundary in the actual CLI.
+  -- Commands outside each armed case are delegated to real Git.
   let shim := tmp / "git-read-shim"
   IO.FS.createDirAll shim
   IO.FS.writeFile (shim / "git") r#"#!/bin/sh
 if [ "$1" = "-C" ]; then
+  if [ -n "$TL_TEST_REMOTE_CONTACT" ] &&
+     { [ "$GIT_NO_LAZY_FETCH" != 1 ] || [ "${GIT_ALLOW_PROTOCOL-unset}" != "" ]; }; then
+    printf 'unsafe environment for %s\n' "$3" >> "$TL_TEST_REMOTE_CONTACT"
+  fi
   if [ "$3 $4 $5" = "$TL_TEST_FAIL_READ" ]; then
+    if [ "$TL_TEST_READ_STATUS" = "one" ]; then
+      printf 'fixture Git read failed\rsecond line\n' >&2
+      exit 1
+    fi
     if [ "$TL_TEST_READ_STATUS" = "timeout" ]; then sleep 2; fi
     echo "fixture Git read failed" >&2
     exit 2
   fi
+  case "$3" in
+    hash-object|mktree|commit-tree|update-ref)
+      if [ "$3" = "$TL_TEST_DENY_WRITE" ]; then
+        printf 'error: %s\nfatal: Git write failed\n' "$TL_TEST_WRITE_ERROR" >&2
+        exit 128
+      fi ;;
+    ls-remote|fetch|push|remote)
+      if [ -n "$TL_TEST_REMOTE_CONTACT" ]; then
+        printf '%s\n' "$3" >> "$TL_TEST_REMOTE_CONTACT"
+        exit 128
+      fi ;;
+  esac
+  if [ "$3" = "push" ] && [ "$TL_TEST_FAIL_PUSH" = "1" ]; then
+    printf 'To fixture\n!\tfixture:refs/tl/log\t[remote rejected] (hook declined)\n'
+    printf '%s\n' 'remote: first diagnostic' 'error: second diagnostic' >&2
+    exit 1
+  fi
+  case "$3 $4 $5" in
+    'config --get tl.remote'|'config --get tl.gitRemoteTimeoutMs')
+      if [ -n "$TL_TEST_REMOTE_CONTACT" ]; then
+        printf '%s\n' "$5" >> "$TL_TEST_REMOTE_CONTACT"
+        exit 128
+      fi ;;
+  esac
 fi
 exec "$TL_TEST_REAL_GIT" "$@"
 "#
@@ -1495,7 +1577,98 @@ exec "$TL_TEST_REAL_GIT" "$@"
       o := o ++ [check s!"doctor warns when {read} fails ({status})"
         (doctor.exitCode == 0 && row.any (fun c => jStr c "status" == some "warn" &&
           (jStr c "message").any (·.contains evidence))) doctor.stdout]
-  return o
+  git a ["config", "tl.autosync", "true"]
+  let anchor ← spawn ["create", "publication recovery anchor", "--json"] [] (some a)
+  let data (out : IO.Process.Output) :=
+    ((Json.parse out.stdout).toOption.bind (fun j => jGet j "data")).getD .null
+  let some anchorId := jStr (data anchor) "id"
+    | throw (IO.userError s!"could not create recovery fixture: {anchor.stderr}")
+  let baseline ← spawn ["sync", "--json"] [] (some a)
+  unless baseline.exitCode == 0 do
+    throw (IO.userError s!"could not sync recovery fixture: {baseline.stdout}")
+  let marker := a / ".tl" / "local" / "last-sync"
+  let lastSync ← IO.FS.readFile marker
+  let remoteTip ← gitOut aBare ["rev-parse", "--verify", "refs/tl/log"]
+  let contact := tmp / "remote-contact"
+  let offlineEnv := [("PATH", some (shim.toString ++ ":" ++ path)),
+    ("TL_TEST_REAL_GIT", some realGit.stdout.trimAscii.toString),
+    ("TL_TEST_REMOTE_CONTACT", some contact.toString)]
+  let failures := [("hash-object", "Operation not permitted", true),
+    ("hash-object", "Permission denied", true), ("update-ref", "Read-only file system", true),
+    ("mktree", "insufficient permission for adding an object to repository database .git/objects", true),
+    ("commit-tree", "unable to write object: Permission denied.", true),
+    ("hash-object", "fixture object writer failed", false),
+    ("update-ref", "Permission denied by project policy", false)]
+  for ((op, failure, permission), index) in failures.zipIdx do
+    let human := index == 1
+    let body := s!"saved note {index}"
+    let denied ← spawn (["note", "add", anchorId, body] ++ if human then [] else ["--json"])
+      (offlineEnv ++ [("TL_TEST_DENY_WRITE", some op), ("TL_TEST_WRITE_ERROR", some failure)]) (some a)
+    let localNotes ← spawn ["note", "list", anchorId, "--json"] [] (some a)
+    let siblingNotes ← spawn ["note", "list", anchorId, "--json"] [] (some w)
+    let notice := if human then denied.stderr else denied.stdout
+    let saved := notice.contains "The write is saved locally" &&
+      notice.contains "the Git directory is not writable in this context"
+    o := o ++ [check s!"auto-sync discloses a durable, unpublished note ({failure})"
+      (denied.exitCode == 0 && (human || denied.stdout.contains "\"ok\":true") &&
+        (saved == permission) &&
+        denied.stderr.contains "`tl sync --local`" && notice.contains "`tl sync --local`" &&
+        notice.contains s!"error: {failure} | fatal: Git write failed" &&
+        localNotes.exitCode == 0 && localNotes.stdout.contains body &&
+        siblingNotes.exitCode == 0 && !siblingNotes.stdout.contains body)
+      s!"{denied.stdout}\n{denied.stderr}\n{localNotes.stdout}\n{siblingNotes.stdout}"]
+  let longFailure := String.ofList (List.replicate 1500 'x') ++ ": Permission denied"
+  let verbose ← spawn ["note", "add", anchorId, "long diagnostic", "--json"]
+    (offlineEnv ++ [("TL_TEST_DENY_WRITE", some "hash-object"), ("TL_TEST_WRITE_ERROR", some longFailure)]) (some a)
+  o := o ++ [check "a truncated diagnostic retains publication recovery instructions"
+    (verbose.exitCode == 0 && [verbose.stdout, verbose.stderr].all fun msg =>
+      msg.contains "The write is saved locally" && msg.contains "`tl sync --local`") verbose.stderr]
+  let recovery ← spawn ["sync", "--local", "--json"] offlineEnv (some a)
+  let localLeg := (jGet (data recovery) "local").getD .null
+  let remoteLeg := (jGet (data recovery) "remote").getD .null
+  let visible ← spawn ["note", "list", anchorId, "--json"] [] (some w)
+  let humanSync ← spawn ["sync", "--local"] offlineEnv (some a)
+  let after ← gitOut aBare ["rev-parse", "--verify", "refs/tl/log"]
+  o := o ++
+    [check "local sync publishes pending notes and the sibling can read them"
+       (recovery.exitCode == 0 && jBool localLeg "published" == some true &&
+         visible.exitCode == 0 && (List.range failures.length).all
+           (fun index => visible.stdout.contains s!"saved note {index}")) s!"{recovery.stdout}\n{visible.stdout}",
+     check "local sync reports deliberate remote skip without resolving or contacting the remote"
+       (jBool remoteLeg "ran" == some false && jStr remoteLeg "reason" == some "local-only" &&
+         humanSync.exitCode == 0 && humanSync.stdout.contains "shared locally only" &&
+         recovery.stderr.isEmpty && !(← contact.pathExists)) s!"{recovery.stdout}\n{recovery.stderr}\n{humanSync.stdout}",
+     check "local sync preserves the remote ref and the last remote-sync marker"
+       (remoteTip.exitCode == 0 && after.exitCode == 0 && remoteTip.stdout == after.stdout &&
+         (← IO.FS.readFile marker) == lastSync)]
+  let pushFailure ← spawn ["sync", "--json"]
+    (offlineEnv.filter (fun (key, _) => key != "TL_TEST_REMOTE_CONTACT") ++ [("TL_TEST_FAIL_PUSH", some "1")])
+    (some a)
+  o := o ++ [check "remote push failure separates porcelain status and diagnostic lines"
+    (pushFailure.exitCode == 1 &&
+      pushFailure.stdout.contains "(hook declined) | remote: first diagnostic | error: second diagnostic")
+    pushFailure.stdout]
+  let shimEnv := offlineEnv.filter (fun (key, _) => key != "TL_TEST_REMOTE_CONTACT")
+  for read in ["config --get tl.gitTimeoutMs", "config --get tl.gitRemoteTimeoutMs",
+               "config --get tl.remote", "symbolic-ref --short -q", "rev-parse --verify --quiet"] do
+    let failed ← spawn ["sync", "--json"]
+      (shimEnv ++ [("TL_TEST_FAIL_READ", some read), ("TL_TEST_READ_STATUS", some "one")]) (some a)
+    o := o ++ [check s!"exit one with a diagnostic is a failed read for {read}"
+      (failed.exitCode == 1 && failed.stdout.contains "fixture Git read failed | second line") failed.stdout]
+  git a ["config", "tl.gitRemoteTimeoutMs", "bad"]
+  let localRun ← spawn ["sync", "--local", "--json"] [] (some a)
+  o := o ++ [check "remote timeout settings do not block local sync" (localRun.exitCode == 0) localRun.stdout]
+  for (args, expected) in [(["sync"], 1), (["ready", "--sync"], 0), (["doctor", "--sync"], 0)] do
+    let result ← spawn (args ++ ["--json"]) [] (some a)
+    o := o ++ [check s!"{args} preserves JSON on invalid remote timeout"
+      (result.exitCode == expected && (Json.parse result.stdout).isOk &&
+        (result.stdout ++ result.stderr).contains "invalid tl.gitRemoteTimeoutMs") result.stdout]
+  let claim ← spawn ["claim", anchorId, "--verify", "--json"] [] (some a)
+  o := o ++ [check "claim refuses unverified state on invalid remote timeout"
+    (claim.exitCode == 17 && claim.stdout.contains "\"code\":\"verify-failed\"" &&
+      claim.stdout.contains "invalid tl.gitRemoteTimeoutMs") claim.stdout]
+  git a ["config", "--unset", "tl.gitRemoteTimeoutMs"]
+  return o ++ (← partialCloneRows tmp a aBare contact anchorId offlineEnv (fun args env cwd => spawn args env cwd) git gitOut)
 
 /-- Spawned-binary hostile-environment matrix. Fixture git calls throw, so a
     setup failure (a global `commit.gpgsign` with no usable key, a
@@ -2943,21 +3116,32 @@ def cliAutoSyncTests : IO (List Outcome) := do
           && out.notes.any (fun note => note.contains "auto-sync skipped" && note.contains "non-UTF-8"))
         s!"notes={out.notes}"
     | .error e => { name := "write outlives invalid auto-sync configuration", passed := false, msg := e.message }]
-  -- (c) a publish failure is disclosed and never fails the write (ADR-0021 §4):
-  -- the object store is read-only, so update-ref fails but the append already
-  -- landed. Root bypasses permissions, so only assert the survive-invariant there.
+  -- The Git object store is read-only while the local append remains writable.
+  -- Root bypasses chmod, so only assert durability there.
   let uid ← (IO.Process.output { cmd := "id", args := #["-u"] } : IO _)
   let isRoot := uid.stdout.trimAscii.toString == "0"
-  let _ ← (IO.Process.output { cmd := "chmod", args := #["-R", "0500", (root / ".git").toString] } : IO _)
-  let res ← run' ["create", "write outlives a failed publish", "--dir", aDir, "--actor", "a"]
+  let objects := root / ".git" / "objects"
+  let setObjectMode (mode : String) : IO Unit := do
+    let out ← IO.Process.output { cmd := "chmod", args := #["-R", mode, objects.toString] }
+    unless out.exitCode == 0 do throw (IO.userError out.stderr)
+  setObjectMode "0500"
+  let res ← try
+    run' ["create", "write outlives a failed publish", "--dir", aDir, "--actor", "a"]
+    finally setObjectMode "0700"
   o := o ++ [(match res with
     | .ok out => check "a write succeeds and discloses when auto-sync's publish fails"
         ((jStr out.data "id").isSome
-         && (isRoot || out.notes.any (fun n => (n.splitOn "auto-sync skipped").length > 1)))
+         && (isRoot || out.notes.any (fun n => n.contains "The write is saved locally" &&
+           n.contains "the Git directory is not writable" && n.contains "`tl sync --local`")))
         ("notes=" ++ String.intercalate "|" out.notes)
     | .error e => { name := "write outlives a failed publish", passed := false,
                     msg := s!"write failed: {e.code.wire}: {e.message}" })]
-  let _ ← (IO.Process.output { cmd := "chmod", args := #["-R", "0700", (root / ".git").toString] } : IO _)
+  o := o ++ [← expectData "local sync succeeds when the object store becomes writable again"
+    ["sync", "--local", "--dir", aDir] (fun j =>
+      jBool ((jGet j "local").getD .null) "ran" == some true),
+    ← expectData "a sibling sees the durable write after Git write access is restored"
+      ["list", "--dir", bDir, "--json"] (fun j =>
+        (jArr j "items").any (fun it => jStr it "title" == some "write outlives a failed publish"))]
   -- (d) no-git degrade: a write in a non-repo dir succeeds with no auto-sync
   -- note (syncLocal is a silent no-op when there is no shared ref).
   let solo ← IO.FS.createTempDir

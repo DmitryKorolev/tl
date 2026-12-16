@@ -60,7 +60,11 @@ Each working copy keeps its own `.tl/` replica. The shared Git ref is
 `refs/tl/log`. A read absorbs changes already published to that *local* ref
 by linked worktrees. When `tl.autosync` is enabled (normally for linked
 worktrees), writes best-effort publish to the local ref. Failure is reported
-in top-level `notes`, and the write itself remains durable.
+in top-level `notes`, and the write itself remains durable. Run
+`tl sync --local` from the worktree that saved the write to publish it
+to siblings and absorb their changes. If Git write access is blocked,
+use a writable session in that worktree. This command skips the remote leg
+and leaves the last remote-sync marker intact.
 
 `tl sync` publishes to the local ref, then, if a remote is configured, fetches,
 unions, and pushes the task ref. A command's `--sync` option uses that same

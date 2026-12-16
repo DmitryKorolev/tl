@@ -188,9 +188,12 @@ field settled deterministically (last writer wins).
   (a dedicated git ref)                      and on every other clone
 ```
 
-Worktrees of one repo share the local ref automatically — a read absorbs a
-sibling's published ops without an explicit sync; syncing with a remote is
-an explicit `tl sync`.
+Worktrees of one repo share the local ref automatically. A read absorbs a
+sibling's published ops. Run `tl sync --local` to publish pending writes and
+absorb sibling changes without contacting a remote. If auto-sync reports that
+the Git directory is read-only, the write is saved in your worktree. Run
+`tl sync --local` there from a session with write access to the Git directory
+to publish it to siblings. Use `tl sync` to reconcile with a configured remote.
 
 The ref transport is
 [ADR-0001](docs/adr/ADR-0001-op-log-on-dedicated-ref.md), the CRDT

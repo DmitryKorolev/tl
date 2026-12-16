@@ -191,10 +191,21 @@ def runBounded (cfg : IO.Process.SpawnArgs) (stdin : ByteArray) (timeoutMs : Nat
   let _ ← IO.asTask (do let _ ← child.wait.toBaseIO; pure ()) Task.Priority.dedicated
   return (124, ByteArray.empty, timeoutDiagnostic timeoutMs cleanup)
 
-/-- Per-repo memo of the resolved (local, remote) timeouts, so the git-config
-    read happens at most once per repo per process (tl is one-shot; a process may
-    touch several repos under test) — never once per git call. -/
-initialize timeoutCache : Std.Mutex (Std.HashMap String (Nat × Nat)) ← Std.Mutex.new {}
+/-- Cache each queried timeout per repo for the lifetime of the process. -/
+initialize timeoutCache : Std.Mutex (Std.HashMap (String × Bool) Nat) ← Std.Mutex.new {}
+
+/-- Preserve the boundaries of Git's diagnostic lines in a single-line
+    message. Keep the original output for status and retry classification. -/
+private def gitDiagnostic (raw : String) : String :=
+  String.intercalate " | " ((((raw.replace "\r" "\n").splitOn "\n").map (·.trimAscii.toString)).filter (!·.isEmpty))
+
+/-- Local plumbing must stay offline even when Git needs a missing object in
+    a partial clone. Disable lazy fetching and deny Git transport protocols. -/
+private def localGitEnv : Array (String × Option String) :=
+  #[("GIT_NO_LAZY_FETCH", some "1"), ("GIT_ALLOW_PROTOCOL", some "")]
+
+private def configUnset (code : UInt32) (stderr : String) : Bool :=
+  code == 1 && stderr.trimAscii.toString.isEmpty
 
 /-- Read one `tl.git*TimeoutMs` git-config value (ms), falling back to `dflt`
     when unset. The config read is itself bounded (the local
@@ -202,10 +213,10 @@ initialize timeoutCache : Std.Mutex (Std.HashMap String (Nat × Nat)) ← Std.Mu
     disables the bound (see `runBounded`). -/
 private def readTimeoutNat (d : Dirs) (key : String) (dflt : Nat) : IO Nat := do
   let (code, out, err) ← runBounded
-    { cmd := "git", args := #["-C", repoOf d, "config", "--get", key] } .empty localGitTimeoutMs
-  if code == 1 then return dflt
+    { cmd := "git", args := #["-C", repoOf d, "config", "--get", key], env := localGitEnv } .empty localGitTimeoutMs
+  if configUnset code err then return dflt
   if code != 0 then
-    throw (IO.userError s!"cannot read {key} (git exit {code}): {err.trimAscii} — check repository access and Git configuration, then retry")
+    throw (IO.userError s!"cannot read {key} (git exit {code}): {gitDiagnostic err} — check repository access and Git configuration, then retry")
   let some timeout := (String.fromUTF8? out).bind (fun raw =>
         raw.trimAscii.toString.toNat?)
     | throw (IO.userError s!"invalid {key} — set a nonnegative integer in milliseconds (0 disables the timeout), or unset the key")
@@ -214,19 +225,21 @@ private def readTimeoutNat (d : Dirs) (key : String) (dflt : Nat) : IO Nat := do
 /-- The (local, remote) git timeouts for `d`, read fresh from git config
     (`tl.gitTimeoutMs` / `tl.gitRemoteTimeoutMs`, ms; defaults `localGitTimeoutMs`
     / `remoteGitTimeoutMs`). Public for tests; production uses the cached
-    `resolveTimeouts`. -/
+    `resolveTimeout`. -/
 def readTimeoutsUncached (d : Dirs) : IO (Nat × Nat) :=
   return (← readTimeoutNat d "tl.gitTimeoutMs" localGitTimeoutMs,
           ← readTimeoutNat d "tl.gitRemoteTimeoutMs" remoteGitTimeoutMs)
 
-/-- The (local, remote) timeouts for `d`, memoized per repo (`timeoutCache`). -/
-private def resolveTimeouts (d : Dirs) : IO (Nat × Nat) := do
-  let key := repoOf d
+/-- Load only the relevant budget. A local operation can proceed even when
+    the remote timeout is misconfigured. -/
+private def resolveTimeout (d : Dirs) (remote : Bool) : IO Nat := do
+  let key := (repoOf d, remote)
   timeoutCache.atomically do
-    if let some timeouts := (← get)[key]? then return timeouts
-    let timeouts ← readTimeoutsUncached d
-    modify (·.insert key timeouts)
-    return timeouts
+    if let some timeout := (← get)[key]? then return timeout
+    let timeout ← if remote then readTimeoutNat d "tl.gitRemoteTimeoutMs" remoteGitTimeoutMs
+      else readTimeoutNat d "tl.gitTimeoutMs" localGitTimeoutMs
+    modify (·.insert key timeout)
+    return timeout
 
 /-- Decode only textual Git commands. Tree listings and blobs use the byte path. -/
 def decodeGitStdout (out : ByteArray) : Except IO.Error String :=
@@ -241,53 +254,77 @@ def decodeGitStdout (out : ByteArray) : Except IO.Error String :=
 private def git (d : Dirs) (args : List String) (stdin : ByteArray := .empty)
     (env : List (String × Option String) := []) (remote : Bool := false) :
     IO IO.Process.Output := do
-  let (lo, re) ← resolveTimeouts d
+  let timeout ← resolveTimeout d remote
   let (code, out, err) ← runBounded
-    { cmd := "git", args := #["-C", repoOf d] ++ args.toArray, env := env.toArray }
-    stdin (if remote then re else lo)
+    { cmd := "git", args := #["-C", repoOf d] ++ args.toArray,
+      env := #[("LC_ALL", some "C")] ++ (if remote then #[] else localGitEnv) ++ env.toArray }
+    stdin timeout
   let stdout ← IO.ofExcept (decodeGitStdout out)
   return { exitCode := code, stdout, stderr := err }
 
-/-- A git plumbing failure that isn't an expected condition is `internal`
-    (the caller maps "not a repo" / "no remote" to no-upstream itself). -/
-private def gitErr (op : String) (o : IO.Process.Output) : Tl.Error :=
-  .mk' .internal s!"git {op} failed (exit {o.exitCode}): {o.stderr.trimAscii.toString} — repair Git/repository access, then retry `tl sync`"
+private def gitWritePermissionDenied (op stderr : String) : Bool :=
+  ["hash-object", "mktree", "commit-tree", "update-ref"].contains op &&
+    (stderr.splitOn "\n").any fun raw =>
+      let line := raw.trimAscii.toString
+      line.startsWith "error: insufficient permission for adding an object to repository database" ||
+        ((line.startsWith "error: " || line.startsWith "fatal: ") &&
+          ["Operation not permitted", "Permission denied", "Read-only file system"].any
+            (fun reason => line.endsWith (": " ++ reason) || line.endsWith (": " ++ reason ++ ".")))
 
-private def gitRead (d : Dirs) (op : String) (args : List String)
-    (env : List (String × Option String) := []) : TlM IO.Process.Output :=
+/-- Return the diagnostic for a Git object or ref write blocked by permissions. -/
+def gitWritePermissionDiagnostic (e : Tl.Error) : Option String :=
+  match e.context.lookup "gitWritePermissionDiagnostic" with
+  | some (.str diagnostic) => some diagnostic
+  | _ => none
+
+/-- A plumbing failure uses the existing public error code. The context field
+    lets the auto-publication layer select its recovery message without
+    parsing a user-facing error. -/
+private def gitErr (op : String) (o : IO.Process.Output) : Tl.Error :=
+  let diagnostic := s!"git {op} failed (exit {o.exitCode}): {gitDiagnostic o.stderr}"
+  if gitWritePermissionDenied op o.stderr then
+    { code := .internal
+      message := s!"{diagnostic} — retry from a context with write access to the Git directory"
+      context := [("gitWritePermissionDiagnostic", .str diagnostic)] }
+  else .mk' .internal s!"{diagnostic} — check Git/repository access, then retry the command"
+
+private def gitIO (op : String) (action : IO α) : TlM α :=
   liftSys (fun e => .mk' .internal
-    s!"cannot read Git {op}: {e} — check Git and repository access, then retry")
-    (git d args (env := env))
+    s!"cannot run Git {op}: {e} — check Git and repository access, then retry") action
+
+private def gitRead (d : Dirs) (op : String) (args : List String) : TlM IO.Process.Output :=
+  gitIO op (git d args)
 
 private def outsideGitRepo (o : IO.Process.Output) : Bool :=
   o.exitCode == 128 && o.stderr.startsWith "fatal: not a git repository"
 
 private def run (d : Dirs) (op : String) (args : List String) (stdin : ByteArray := .empty)
     (env : List (String × Option String) := []) (remote : Bool := false) : TlM String := do
-  let o ← (git d args stdin env remote : IO _)
+  let o ← gitIO op (git d args stdin env remote)
   if o.exitCode == 0 then return o.stdout.trimAscii.toString
   else throw (gitErr op o)
 
 /-- Run git with raw-`ByteArray` stdin and stdout — the byte-faithful path for
     `hash-object`/`cat-file` (a segment line may carry arbitrary bytes; the union
     is a *byte*-level line set, ADR-0001 §5). Uses the configured local Git deadline via `runBounded`. -/
-private def gitBytes (d : Dirs) (args : List String) (stdin : ByteArray := .empty) :
+private def gitBytes (d : Dirs) (args : List String) (stdin : ByteArray) (allowLazyFetch : Bool) :
     IO (UInt32 × ByteArray × String) := do
-  let (lo, _) ← resolveTimeouts d
-  runBounded { cmd := "git", args := #["-C", repoOf d] ++ args.toArray } stdin lo
+  let lo ← resolveTimeout d false
+  runBounded { cmd := "git", args := #["-C", repoOf d] ++ args.toArray,
+               env := #[("LC_ALL", some "C")] ++ (if allowLazyFetch then #[] else localGitEnv) } stdin lo
 
 /-- The `TlM` wrapper over `gitBytes`: a non-zero exit is an `internal` git
     failure carrying the stderr (the caller maps expected conditions itself). -/
 private def runBytes (d : Dirs) (op : String) (args : List String)
-    (stdin : ByteArray := .empty) : TlM ByteArray := do
-  let (code, out, err) ← (gitBytes d args stdin : IO _)
+    (stdin : ByteArray := .empty) (allowLazyFetch : Bool := false) : TlM ByteArray := do
+  let (code, out, err) ← gitIO op (gitBytes d args stdin allowLazyFetch)
   if code == 0 then return out
   else throw (gitErr op { exitCode := code, stdout := "", stderr := err })
 
 /-- Is the `.tl` directory inside a usable git repository? (The override /
     repo-less case has no ref transport — the caller reports `no-upstream`.) -/
 def inGitRepo (d : Dirs) : TlM Bool := do
-  let o ← gitRead d "directory" ["rev-parse", "--git-dir"] [("LC_ALL", some "C")]
+  let o ← gitRead d "directory" ["rev-parse", "--git-dir"]
   if o.exitCode == 0 then return true
   if outsideGitRepo o then return false
   throw (gitErr "rev-parse --git-dir" o)
@@ -302,9 +339,9 @@ structure PinnedRef where
 /-- Capture an immutable object identity before reading any of its contents.
     A missing ref is empty; operational Git failures are not empty state. -/
 def pinRef (d : Dirs) (ref : String) : TlM (Option PinnedRef) := do
-  let o ← (git d ["rev-parse", "--verify", "--quiet", ref] : IO _)
+  let o ← gitIO "rev-parse" (git d ["rev-parse", "--verify", "--quiet", ref])
   if o.exitCode == 0 then return some ⟨o.stdout.trimAscii.toString⟩
-  else if o.exitCode == 1 then return none
+  else if o.exitCode == 1 && o.stderr.trimAscii.toString.isEmpty then return none
   else throw (gitErr "rev-parse" o)
 
 /-- The current task-log identity, captured once. -/
@@ -331,12 +368,13 @@ structure SegmentBlob where
 deriving Repr, Inhabited, BEq
 
 private def invalidTreeListing : Tl.Error :=
-  .mk' .internal "Git returned a malformed ls-tree record — check the Git executable and repository, then retry `tl sync`"
+  .mk' .internal "Git returned a malformed ls-tree record — check the Git executable and repository, then retry the original command"
 
 /-- Classify complete NUL-delimited records before reading any blobs.
     Only the ASCII metadata and candidate replica names need decoding. -/
-def parseTreeListing (listing : ByteArray) :
-    Except Tl.Error (List SegmentBlob × List ForeignEntry) := do
+private def parseTreeObjects (listing : ByteArray) :
+    Except Tl.Error (List SegmentBlob × List ForeignEntry × List String) := do
+  let mut objects := #[]
   let mut start := 0
   let mut tab := none
   let mut segments : Array SegmentBlob := #[]
@@ -364,6 +402,8 @@ def parseTreeListing (listing : ByteArray) :
       | some id =>
         if kind == "blob" then segments := segments.push { replicaId := id, oid }
       | none =>
+        -- Gitlinks refer to commits in another repository.
+        if kind != "commit" then objects := objects.push oid
         foreign := foreign.push { name, raw := listing.extract start i }
       start := i + 1
       tab := none
@@ -371,7 +411,12 @@ def parseTreeListing (listing : ByteArray) :
       tab := some i
     i := i + 1
   unless start == listing.size do throw invalidTreeListing
-  return (segments.toList, foreign.toList)
+  return (segments.toList, foreign.toList, objects.toList)
+
+def parseTreeListing (listing : ByteArray) :
+    Except Tl.Error (List SegmentBlob × List ForeignEntry) := do
+  let (segments, foreign, _) ← parseTreeObjects listing
+  return (segments, foreign)
 
 /-- A linear walk of two name-sorted entry lists (fuel is `|a| + |b|`; the
     zero arm is dead). Within a git tree names are unique, so each side is
@@ -431,22 +476,27 @@ def decodeBlobBatch (blobs : List SegmentBlob) (raw : ByteArray) :
     exception: a segment-*named* entry that is not a blob is dropped outright —
     carrying it could collide with that replica's real segment entry in a
     later tree build. -/
-def readPinnedEntries (d : Dirs) (ref : PinnedRef) :
+def readPinnedEntries (d : Dirs) (ref : PinnedRef) (allowLazyFetch : Bool := false) :
     TlM (List SegmentData × List ForeignEntry) := do
-  let listing ← runBytes d "ls-tree" ["ls-tree", "-z", ref.oid]
-  let (blobs, foreign) ← MonadExcept.ofExcept (parseTreeListing listing)
+  let listing ← runBytes d "ls-tree" ["ls-tree", "-z", ref.oid] .empty allowLazyFetch
+  let (blobs, foreign, objects) ← MonadExcept.ofExcept (parseTreeObjects listing)
+  -- mktree checks that carried entries exist but does not hydrate them.
+  -- Request only their metadata so unknown contents stay out of memory.
+  if allowLazyFetch && !objects.isEmpty then
+    let ids := String.join (objects.map fun oid => oid ++ "\n")
+    let _ ← runBytes d "cat-file" ["cat-file", "--batch-check"] ids.toUTF8 true
   if blobs.isEmpty then return ([], foreign)
   let requests := String.join (blobs.map fun blob => blob.oid ++ "\n")
-  let raw ← runBytes d "cat-file" ["cat-file", "--batch"] requests.toUTF8
+  let raw ← runBytes d "cat-file" ["cat-file", "--batch"] requests.toUTF8 allowLazyFetch
   let segments ← MonadExcept.ofExcept (decodeBlobBatch blobs raw)
   return (segments, foreign)
 
 /-- Read an optional captured snapshot; an absent ref contributes no entries. -/
-def readPinnedEntries? (d : Dirs) (ref : Option PinnedRef) :
+def readPinnedEntries? (d : Dirs) (ref : Option PinnedRef) (allowLazyFetch : Bool := false) :
     TlM (List SegmentData × List ForeignEntry) :=
   match ref with
   | none => pure ([], [])
-  | some pinned => readPinnedEntries d pinned
+  | some pinned => readPinnedEntries d pinned allowLazyFetch
 
 /-- Convenience reader for callers that do not need to retain the identity.
     Resolve once, then read only the captured object. -/
@@ -529,10 +579,11 @@ private def refLockContended (stderr : String) : Bool :=
 
 private def updateRefCas (d : Dirs) (commit : String) (expectedTip : Option String) :
     TlM (Option String) := do
-  let o ← (git d (casArgs commit expectedTip) (env := [("LC_ALL", some "C")]) : IO _)
+  let o ← gitIO "update-ref" (git d (casArgs commit expectedTip))
   if o.exitCode == 0 then return some commit
   if o.exitCode == 124 then throw (gitErr "update-ref" o)
   if refLockContended o.stderr then return none
+  if gitWritePermissionDenied "update-ref" o.stderr then throw (gitErr "update-ref" o)
   if (← refTip d) != expectedTip then return none
   throw (gitErr "update-ref" o)
 
@@ -559,9 +610,9 @@ def writeRefCas (d : Dirs) (segs : List SegmentData) (foreign : List ForeignEntr
 private def readConfig (d : Dirs) (args : List String) (key : String) :
     TlM (Option String) := do
   let op := s!"config '{key}'"
-  let o ← gitRead d op (["config"] ++ args ++ [key]) [("LC_ALL", some "C")]
+  let o ← gitRead d op (["config"] ++ args ++ [key])
   if o.exitCode == 0 then return some o.stdout
-  if o.exitCode == 1 && o.stderr.trimAscii.toString.isEmpty then return none
+  if configUnset o.exitCode o.stderr then return none
   -- With multiple worktrees and no extension, a worktree config scope does
   -- not exist. Git reports this differently from an unset key.
   if args.head? == some "--worktree" && o.exitCode == 128 &&
@@ -577,7 +628,7 @@ def gitIdentityEmail (dir : Option String) : TlM (Option String) := do
     s!"cannot read Git identity: {e} — check Git access or set TL_ACTOR")
     (runBounded { cmd := "git", args := atDir ++ #["config", "--get", "user.email"] }
       .empty localGitTimeoutMs)
-  if code == 1 then return none
+  if configUnset code err then return none
   if code != 0 then
     throw (gitErr "config read for 'user.email'" { exitCode := code, stdout := "", stderr := err })
   let email ← liftSys (fun e => .mk' .internal
@@ -601,7 +652,7 @@ private def configValues (raw : Option String) : List String :=
 
 /-- Set a local `git config <key> <value>`; returns whether it took. -/
 def gitConfigSet (d : Dirs) (key value : String) : TlM Bool := do
-  let o ← (git d ["config", key, value] : IO _)
+  let o ← gitIO "config" (git d ["config", key, value])
   return o.exitCode == 0
 
 /-- Every value of `key` at `scope` (`--global`/`--local`/`--worktree`), in
@@ -669,7 +720,7 @@ def gitVersion (timeoutMs : Nat := localGitTimeoutMs) : IO (Option (Nat × Nat))
     classification of the filesystem-discovered location — doctor compares
     it against the state root to report a split-brain placement. -/
 def gitToplevel (d : Dirs) : TlM (Option String) := do
-  let o ← gitRead d "worktree root" ["rev-parse", "--show-toplevel"] [("LC_ALL", some "C")]
+  let o ← gitRead d "worktree root" ["rev-parse", "--show-toplevel"]
   if o.exitCode == 0 then return some o.stdout.trimAscii.toString
   if outsideGitRepo o ||
       (o.exitCode == 128 && o.stderr.startsWith "fatal: this operation must be run in a work tree") then
@@ -693,9 +744,9 @@ def isLinkedWorktree (d : Dirs) : TlM Bool := do
 
 /-- The current branch (`none` on a detached HEAD). -/
 def currentBranch (d : Dirs) : TlM (Option String) := do
-  let o ← gitRead d "branch" ["symbolic-ref", "--short", "-q", "HEAD"] [("LC_ALL", some "C")]
+  let o ← gitRead d "branch" ["symbolic-ref", "--short", "-q", "HEAD"]
   if o.exitCode == 0 then return some o.stdout.trimAscii.toString
-  if o.exitCode == 1 || outsideGitRepo o then return none
+  if (o.exitCode == 1 && o.stderr.trimAscii.toString.isEmpty) || outsideGitRepo o then return none
   throw (gitErr "symbolic-ref HEAD" o)
 
 /-- Does the named remote exist (has a configured URL)? -/
@@ -755,7 +806,7 @@ def fetchRemoteLog (d : Dirs) (remote : String)
     afterFetch
     let some pinned ← pinRef d scratch
       | throw (.mk' .internal "the private fetched ref disappeared — retry `tl sync`; another process may be modifying internal refs")
-    let (segs, foreign) ← readPinnedEntries d pinned
+    let (segs, foreign) ← readPinnedEntries d pinned (allowLazyFetch := true)
     return (some pinned.oid, segs, foreign)
   -- Capture both layers of failure so cleanup always runs and its diagnostic
   -- can accompany the primary error, including when Git could not be spawned.
@@ -790,8 +841,8 @@ def writeRefMergeCas (d : Dirs) (segs : List SegmentData) (foreign : List Foreig
     Pushing the explicit oid (`<commit>:refs/tl/log`) rather than the ref name
     sends exactly what was just written, immune to a concurrent local move. -/
 def pushRefLog (d : Dirs) (remote : String) (commit : String) : TlM Bool := do
-  let o ← (git d ["push", "--porcelain", remote, s!"{commit}:refs/tl/log"]
-            (remote := true) : IO _)
+  let o ← gitIO "push" (git d ["push", "--porcelain", remote, s!"{commit}:refs/tl/log"]
+            (remote := true))
   if o.exitCode == 0 then return true
   -- --porcelain writes per-ref status to stdout; only these two reasons are the
   -- retryable race (a hook decline reads "(... hook declined)", an auth/transport
@@ -806,6 +857,6 @@ def pushRefLog (d : Dirs) (remote : String) (commit : String) : TlM Bool := do
   if rejected then
     return false
   else throw (.mk' .internal
-    s!"git push to '{remote}' failed (exit {o.exitCode}): {(status ++ o.stderr).trimAscii.toString} — check remote access and any server-side hooks, then retry `tl sync`")
+    s!"git push to '{remote}' failed (exit {o.exitCode}): {gitDiagnostic (status ++ "\n" ++ o.stderr)} — check remote access and any server-side hooks, then retry `tl sync`")
 
 end Tl.Sync

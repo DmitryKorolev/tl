@@ -79,7 +79,7 @@ private def reconcileRemote (d : Dirs) (remote : String)
     let (remoteTip, remoteSegs, remoteForeign) ← fetchRemoteLog d remote
     let localPinned ← pinLogRef d
     let localTip := localPinned.map (·.oid)
-    let (localSegs, localForeign) ← readPinnedEntries? d localPinned
+    let (localSegs, localForeign) ← readPinnedEntries? d localPinned (allowLazyFetch := true)
     let merged := unionSegments localSegs remoteSegs
     let pulled := pulledAcc || !segsEquiv merged localSegs       -- remote had content we lacked
     -- push only when we have content the remote lacks (never an empty-log churn

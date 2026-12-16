@@ -59,7 +59,10 @@ flags. Use `tl help <command>` for human-readable detail; do not guess flags.
 ## Sharing requires a separate decision
 
 Ordinary reads and writes can share through the local `refs/tl/log` among
-linked worktrees. With a configured remote, `tl sync`, a command's `--sync`
+linked worktrees. Run `tl sync --local` in the worktree with pending writes
+to publish them without contacting a remote. If the Git directory is
+read-only in this session, run it there from a session with Git write access.
+With a configured remote, `tl sync`, a command's `--sync`
 flag, and `tl claim --verify` can fetch **and push** the task ref. Check the
 effective push destination, including Git URL rewrites, and obtain
 authorization for remote publication before using any of them. A CLI note

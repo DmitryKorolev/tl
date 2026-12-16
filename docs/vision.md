@@ -131,7 +131,7 @@ Work loop
 | `tl ready [--assignee] [--label] [--limit] [--sync]` | ranked, filterable list of workable items — the core feature; flags a one-line staleness advisory when the local view may be behind upstream (`--sync` = reconcile first, then list — ADR-0011) |
 | `tl init [--stealth]` | create the (gitignored) `.tl/`, mint the replica-id, and (in a git repo) wire up sharing; `--stealth` = local-only, zero repo-visible trace (un-stealth later: remove `.tl/local/stealth`, run `tl sync` — nothing migrates, ADR-0001 §7). Grows across stages (ADR-0001 §4 / ADR-0012) |
 | `tl import <path> [--force]` | one-shot migration from an existing tracker's data; refuses existing task state (local `.tl/log/` segments or a local/remote `refs/tl/log`) without `--force` (ADR-0005) |
-| `tl sync` | publish/receive task state: fetch + union-merge + push the `refs/tl/log` ref (ADR-0001) — the transport, since `tl` never commits to your branch |
+| `tl sync` | publish and absorb task state via `refs/tl/log`, then fetch, union-merge, and push to a configured remote. Use `tl sync --local` to share with sibling worktrees without contacting a remote (ADR-0016). |
 | `tl claim <id> [--sync] [--verify]` | take a ready item only; non-ready targets are refused with `not-claimable` and actionable reasons (direct unclosed blockers — `tl why` for the transitive set — deferred until, epic, closed/in-progress; ADR-0020). `--sync` publishes around the take; `--verify` is an explicit preflight against the freshest reachable state (ADR-0001/0003/0013) |
 | `tl update <id> [--actor] [-p] [--slug] …` | scalar field edits via flags; `--description -` reads stdin (empty clears; strips one final LF, ADR-0017 §8). (`--actor` records provenance; `assignee` is claim-only, not an `update` field; lifecycle status uses `claim`/`close`/`reopen`; edges use `dep`/`parent`, never `update`) |
 | `tl edit <id>` | open title/description in `$EDITOR` (journal entries are composed once via `note add`, never re-edited; ADR-0027) |
@@ -356,7 +356,7 @@ meta clear --actor
 meta list
 log --limit --since --until --last
 stats
-sync
+sync --local
 quarantine --actor
 doctor --sync
 version

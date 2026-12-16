@@ -42,7 +42,7 @@ def preWriteRefresh (dirOverride : Option String) :
   let replica ← loadReplica d
   let refresh ← refreshFromRef d (replica.map (·.id))
   let notes := refresh.degraded.toList.map (fun r =>
-    s!"wrote against a moment-stale view: could not refresh from the shared ref ({r}) — fix git/filesystem access, then `tl sync`")
+    s!"wrote against a moment-stale view: could not refresh from the shared ref — check Git/filesystem access, then run `tl sync --local` ({r})")
   return (d, replica, notes)
 
 /-- Auto-sync (ADR-0021): if `tl.autosync` is on, publish this replica's segment
@@ -62,9 +62,11 @@ def autoSyncLocal (d : Dirs) (replica : Replica) (usePublishMarker : Bool := tru
   match ← (publish.run.toBaseIO : IO _) with
   | .ok (.ok _) => return []
   | .ok (.error e) =>
-    return [s!"auto-sync skipped ({e.message}) — run `tl sync` to publish this write to siblings"]
+    if let some diagnostic := gitWritePermissionDiagnostic e then
+      return [s!"auto-sync skipped because the Git directory is not writable in this context. The write is saved locally. Run `tl sync --local` in this worktree with Git write access to publish it to siblings. ({diagnostic})"]
+    return [s!"auto-sync skipped — run `tl sync --local` in this worktree to publish this write to siblings ({e.message})"]
   | .error ioErr =>
-    return [s!"auto-sync skipped ({toString ioErr}) — run `tl sync` to publish this write to siblings"]
+    return [s!"auto-sync skipped — run `tl sync --local` in this worktree to publish this write to siblings ({toString ioErr})"]
 
 /-- The `tl init` auto-sync default (ADR-0021 §5 / ADR-0016 §4): turn
     `tl.autosync` on for a linked worktree (the local leg is free and the whole

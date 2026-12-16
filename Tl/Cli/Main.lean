@@ -468,7 +468,7 @@ def runVerb : List String → TlM CmdOut
     | "sync" => do
       let a ← parse "sync"
       MonadExcept.ofExcept (noPositionals a "sync")
-      cmdSync (a.get? "dir")
+      cmdSync (a.get? "dir") (a.has "local")
     | "doctor" => do
       let a ← parse "doctor"
       MonadExcept.ofExcept (noPositionals a "doctor")

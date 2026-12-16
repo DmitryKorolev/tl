@@ -184,7 +184,7 @@ theorem markedRefresh_contains_ref (own : Option String) (disk ref : List Segmen
       mayMarkRefresh_contains _ allow plan member line merged⟩
 
 def incompleteRefreshMessage : String :=
-  "the replica ID is missing and existing segments still lack shared lines — run `tl init` to establish a replica, then `tl sync` to recover the shared lines"
+  "the replica ID is missing and existing segments still lack shared lines — run `tl init` to establish a replica, then `tl sync --local` to recover the shared lines"
 
 /-- Apply the per-replica plan while the refresh lock excludes foreign replacements. -/
 private def absorbForeign (d : Dirs) (held : RefreshLock d) (ownReplica : Option String)
@@ -237,9 +237,9 @@ private def maxAttempts : Nat := 8
     the ref like a racing sibling between the read and the `update-ref`) and
     pin the retry's re-read. Production callers omit it. -/
 private def reconcile (d : Dirs) (held : RefreshLock d) (ownReplica : Option String)
-    (localSegs : List SegmentData) (beforeCas : TlM Unit) (usePublishMarker : Bool) : Nat → TlM LocalOutcome
+    (localSegs : List SegmentData) (beforeCas : TlM Unit) (usePublishMarker allowLazyFetch : Bool) : Nat → TlM LocalOutcome
   | 0 => throw (.mk' .internal
-      "sync: concurrent writers kept refs/tl/log locked or moving — let the other writer finish, then retry `tl sync`")
+      "sync: concurrent writers kept refs/tl/log locked or moving — let the other writer finish, then retry the original sync command")
   | fuel + 1 => do
     let pinned ← pinLogRef d
     let tip := pinned.map (·.oid)
@@ -250,7 +250,7 @@ private def reconcile (d : Dirs) (held : RefreshLock d) (ownReplica : Option Str
       if let some (mTip, mLen, mHash) ← loadSyncPub d then
         if tip == some mTip && ownBytes.size == mLen && ByteArray.hash ownBytes == mHash then
           return { ran := true, published := false, absorbed := [], tip }
-    let (refSegs, refForeign) ← readPinnedEntries? d pinned
+    let (refSegs, refForeign) ← readPinnedEntries? d pinned allowLazyFetch
     let merged := unionSegments refSegs localSegs
     -- publish only our own ops, and only when they change the ref (a worktree
     -- with no own writes never re-sorts a sibling's segment into a churn
@@ -260,7 +260,7 @@ private def reconcile (d : Dirs) (held : RefreshLock d) (ownReplica : Option Str
     if publish then
       beforeCas
       match ← writeRefCas d merged refForeign tip with
-      | none => reconcile d held ownReplica localSegs beforeCas usePublishMarker fuel  -- lost the CAS race: retry
+      | none => reconcile d held ownReplica localSegs beforeCas usePublishMarker allowLazyFetch fuel  -- lost the CAS race: retry
       | some newTip =>
         let (absorbed, complete) ← absorbForeign d held ownReplica localSegs merged
         if complete then markTip d held (some newTip)
@@ -282,13 +282,14 @@ private def reconcile (d : Dirs) (held : RefreshLock d) (ownReplica : Option Str
     `beforeCas` is the test-only CAS-race seam (see `reconcile`); production
     callers omit it. -/
 def syncLocal (d : Dirs) (ownReplica : Option String)
-    (beforeCas : TlM Unit := pure ()) (usePublishMarker : Bool := false) : TlM LocalOutcome := do
+    (beforeCas : TlM Unit := pure ()) (usePublishMarker : Bool := false)
+    (allowLazyFetch : Bool := false) : TlM LocalOutcome := do
   if !(← inGitRepo d) then
     return { ran := false, published := false, absorbed := [], tip := none }
   liftSys (mapSysError d.relLocal) (Sys.mkdirNoFollow d.base d.relLocal)
   withStoreLock d .refresh fun held => do
     let (localSegs, _) ← readSegments d
-    reconcile d held ownReplica localSegs beforeCas usePublishMarker maxAttempts
+    reconcile d held ownReplica localSegs beforeCas usePublishMarker allowLazyFetch maxAttempts
 
 
 /-! ## Read-time refresh (ADR-0016 §3) -/

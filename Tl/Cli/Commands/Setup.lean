@@ -28,11 +28,13 @@ def readmePrimer : String :=
   "  tl close <id> --as done  finish it\n" ++
   "  tl why <id>              why something is blocked\n" ++
   "  tl sync                  share: publish + absorb via the refs/tl/log git ref\n" ++
+  "  tl sync --local          share with sibling worktrees without contacting a remote\n" ++
   "  tl doctor                project health\n" ++
   "  tl help                  all commands (tl help --json for the grammar)\n\n" ++
-  "Sharing modes: state initialized outside a git repository stays local-only\n" ++
-  "and starts sharing on the first `tl sync` after the directory becomes a git\n" ++
-  "repo with a remote. A stealth project (marker file `local/stealth` in this\n" ++
+  "Sharing modes: state initialized outside a Git repository stays in that\n" ++
+  "directory until it becomes a Git repo. Use `tl sync --local` to share\n" ++
+  "with sibling worktrees or `tl sync` to also sync with a configured remote.\n" ++
+  "A stealth project (marker file `local/stealth` in this\n" ++
   "directory) never shares; to convert it, delete that marker and run `tl sync`\n" ++
   "— nothing migrates: log format, ids, and history are unchanged.\n"
 
