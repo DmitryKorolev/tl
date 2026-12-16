@@ -130,6 +130,9 @@ def writeSelfIgnore (d : Dirs) (_held : MutationLock d) : TlM Unit :=
 def writeCacheContents (d : Dirs) (text : String) : TlM Unit :=
   writeLocalFile d d.relCache text
 
+def writeListingCache (d : Dirs) (text : String) : TlM Unit :=
+  writeLocalFile d (d.relCache ++ ".listing") text
+
 /-- Load `.tl/local/replica`. Absent → `none` (the write path auto-mints,
     ADR-0012); present but not a canonical 13-char id → `corrupt-replica`. -/
 def loadReplica (d : Dirs) : TlM (Option Replica) := do

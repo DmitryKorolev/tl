@@ -649,8 +649,127 @@ def cacheVersionGuardTests : List Outcome :=
        (((st.issueData idA).title.value) == some "Alpha-merged")
        (toString ((st.issueData idA).title.value))]
 
+private def listingCacheTests : IO (List Outcome) := do
+  let (root, _) ← mkProject
+  let dir := root / ".tl"
+  let log := dir / "log"
+  IO.FS.createDirAll log
+  let segment := log / (ownStem ++ ".jsonl")
+  let snapshot := dir / "local" / "cache.listing"
+  let fold := dir / "local" / "cache"
+  let run (args : List String) : IO Tl.Cli.CmdOut := do
+    match ← runTl (Tl.Cli.runVerb (args ++ ["--dir", dir.toString])) with
+    | .ok out => return out
+    | .error e => throw (IO.userError e.message)
+  let now ← nowMs
+  let noteStamp : Stamp := ⟨now * 2^16 + 6, (ofCrockford? ownStem).getD 0, 5006⟩
+  let lines := [
+    mkLine (.create idA { title := some "A" }) 1 ownStem (now - 125000),
+    mkLine (.create idB { title := some "B" }) 2 ownStem (now - 4000),
+    mkLine (.depAdd (idA, idB, .Blocks)) 3 ownStem (now - 3000),
+    mkLine (.claim idA "agent") 4 ownStem (now - 120000),
+    mkLine (.labelAdd idA "work") 5 ownStem (now - 1000),
+    mkLine (.noteAdd idA (mintNoteId noteStamp) "private journal body") 6 ownStem now,
+    mkLine (.create idD { title := some "ready" }) 7 ownStem now]
+  let original := String.join (lines.map (· ++ "\n"))
+  IO.FS.writeFile segment original
+  let args := ["list", "--all", "--limit", "0"]
+  let cold ← run args
+  let saved ← IO.FS.readFile snapshot
+  -- A warm hit must bypass even a broken fold cache. A fallback heals it.
+  IO.FS.writeFile fold "broken"
+  let warm ← run args
+  let filtered ← run ["list", "--label", "work", "--assignee", "agent"]
+  let ready ← run ["ready"]
+  let freshReady ← run ["ready", "--skip-bad"]
+  let stale ← run ["list", "--stale", "1m"]
+  let field (row : Lean.Json) (key : String) := (row.getObjVal? key).toOption.bind (·.getStr?.toOption)
+  let .ok items := warm.data.getObjVal? "items" >>= Lean.Json.getArr?
+    | throw (IO.userError "missing listing rows")
+  let some row := items.find? (fun item => field item "id" == some (displayId idA))
+    | throw (IO.userError "missing claimed row")
+  let mut checks := [
+    check "warm activity includes note add and preserves creation time"
+      (field row "updatedAt" == some (Tl.Cli.hlcIso noteStamp.hlc) &&
+       field row "createdAt" == some (Tl.Cli.hlcIso ((now - 125000) * 2^16 + 1))),
+    check "warm stale filter uses the winning claim" (stale.data.compress.contains idA),
+    check "listing snapshot omits journal bodies" (!saved.contains "private journal body"),
+    check "listing hit retains journal activity, provenance and rendered tree"
+      (cold.data == warm.data && cold.human == warm.human && warm.data.compress.contains "updatedAt"),
+    check "list and ready hits bypass the full fold cache" ((← IO.FS.readFile fold) == "broken"),
+    check "warm listing applies new facets" (filtered.data.compress.contains idA &&
+      !filtered.data.compress.contains idB),
+    check "ready shares listing snapshot"
+      (ready.human == freshReady.human && ready.data.compress.contains idD &&
+       (ready.data.getObjVal? "items").toOption == (freshReady.data.getObjVal? "items").toOption)]
+  let [key, timestamp, payload, _] := saved.splitOn "\n"
+    | throw (IO.userError "missing listing payload")
+  let signed (time json : String) :=
+    let body := key ++ "\n" ++ time ++ "\n" ++ json
+    body ++ "\n" ++ toString (ByteArray.hash body.toUTF8)
+  for (name, contents) in [("truncated", key ++ "\n"), ("checksum", saved ++ "x"),
+      ("invalid JSON", signed timestamp "{"), ("wrong shape", signed timestamp "[]"),
+      ("bad timestamp", signed "invalid" payload), ("clock rollback", signed "9999999999999" payload)] do
+    IO.FS.writeFile snapshot contents
+    let result ← run args
+    checks := check ("listing rebuilds after " ++ name)
+      (result.data == cold.data && (← IO.FS.readFile snapshot) != contents) :: checks
+  let junk := log / "junk.jsonl"
+  IO.FS.writeFile junk "junk\n"
+  let ignored ← run args
+  checks := check "matching snapshot still discloses ignored files"
+    (ignored.notes.any (·.contains "junk.jsonl")) :: checks
+  IO.FS.removeFile junk
+  let appended := original ++ mkLine (.create idC { title := some "new" }) 8 ownStem now ++ "\n"
+  IO.FS.writeFile segment appended
+  let newer ← run args
+  -- Simulate a reader of the previous bytes winning the last atomic rename.
+  IO.FS.writeFile snapshot saved
+  let afterRace ← run args
+  checks := check "late snapshot writer cannot hide appended issue"
+    (newer.data.compress.contains idC && afterRace.data == newer.data) :: checks
+  IO.FS.writeFile segment (appended ++ "bad\n")
+  let damaged ← runTl (Tl.Cli.runVerb (args ++ ["--dir", dir.toString]))
+  checks := check "warm listing refuses appended own damage"
+    (match damaged with | .error e => e.code == .malformedLine | .ok _ => false) :: checks
+  IO.FS.writeFile snapshot saved
+  IO.FS.writeFile segment (original.replace "\"A\"" "\"Z\"")
+  let changed ← run args
+  checks := check "same-length rewrite invalidates listing" (changed.data != cold.data) :: checks
+  IO.FS.removeFile snapshot
+  IO.FS.writeFile (log / (forStem ++ ".jsonl"))
+    (mkLine (.create idC { title := some "future" }) 7 forStem (now + 2 * skewWindowMs) ++ "\n")
+  let deferred ← run args
+  checks := check "skew deferrals are disclosed and bypass listing persistence"
+    (deferred.notes.any (·.contains "held back") && !(← snapshot.pathExists)) :: checks
+  IO.FS.writeFile (log / (forStem ++ ".jsonl")) "bad\n"
+  let refused ← run args
+  checks := check "refused segments bypass listing persistence"
+    (refused.notes.any (·.contains "refused") && !(← snapshot.pathExists)) :: checks
+  IO.FS.removeFile (log / (forStem ++ ".jsonl"))
+  let warning := (mkLine (.update idA { priority := some 1 }) 8 ownStem now).replace
+    "\"priority\":1" "\"priority\":9"
+  IO.FS.writeFile segment (original ++ warning ++ "\n")
+  let warned ← run args
+  checks := check "decode warnings prevent listing persistence"
+    (warned.notes.any (·.contains "clamped") && !(← snapshot.pathExists)) :: checks
+  IO.FS.writeFile segment original
+  let _ ← run (args ++ ["--skip-bad"])
+  checks := check "skip-bad bypasses listing persistence" (!(← snapshot.pathExists)) :: checks
+  let _ ← run args
+  IO.FS.writeFile (dir / "local" / "replica") (forStem ++ "\n")
+  IO.FS.writeFile fold "broken"
+  let _ ← run args
+  checks := check "changed replica invalidates listing" ((← IO.FS.readFile fold) != "broken") :: checks
+  IO.FS.removeFile snapshot
+  IO.FS.writeFile segment (original.replace "\"A\"" "\"Z\"")
+  IO.FS.createDir snapshot
+  checks := check "unwritable listing snapshot degrades to full read"
+    ((← run args).data == changed.data) :: checks
+  return checks
+
 def cacheIoTests : IO (List Outcome) := do
-  let mut o : List Outcome := []
+  let mut o ← listingCacheTests
   let (root, d) ← mkProject
   let cachePath := root / ".tl" / "local" / "cache"
   -- transact folds through the cache and persists it (keyed to pre-append bytes)

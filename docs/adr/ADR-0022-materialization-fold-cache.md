@@ -50,14 +50,14 @@ Two facts shape the design:
 
 ## Decision
 
-### 1. What is cached: the fold, nothing else
+### 1. The full materialization cache
 
 `.tl/local/cache` holds the folded kernel `State` plus, per segment, the
 content key it folded: `(replicaId, byteLen, lineCount, checksum(prefix),
 refused, deferredLines)` (the checksum is core's non-crypto `ByteArray.hash`). Every other `Loaded` field — the `ops` list
 (provenance/`tl log` scan it), refusals, skips, deferrals, the HLC maxima,
 decode warnings, `segmentCount` — is recomputed from a full live line decode
-on every invocation. The cache can therefore only ever change *how the state
+on every full materialization. The cache can therefore only ever change *how the state
 is computed*, never *what a command discloses*; reads stay O(log) in decode
 with the quadratic refold gone (the dominant kernel-walk costs of
 `ready`/`list` are separate work, tracked with the same performance epic).
@@ -154,6 +154,28 @@ valid one, or the highest-frontier one. Destructive GC — discarding the ops be
 the frontier to bound size — stays a separate, deferred, opt-in concern
 (ADR-0008); this cache never discards an op, so any `tl log --since` cursor stays
 serviceable (ADR-0025).
+
+### 5. Exact snapshots for listings
+
+After shared-ref refresh, `list` and `ready` can use a separate
+`.tl/local/cache.listing` snapshot. It carries issue and edge membership,
+the scalar and label data needed for listing, create and claim provenance,
+and the activity HLC computed from the full issue including journal adds.
+Omitting descriptions, metadata and journals keeps decoding proportional
+to the listing data. Ranking, filters, time-dependent fields, sync posture
+and rendering run on each request.
+
+The key includes the listing schema version, fold semantics version, skew
+window, own replica and ordered segment names, byte lengths and full content
+hashes. The reader compares this header before decoding the JSON payload.
+The checksum covers the key, snapshot time and payload together.
+Every lookup reads and hashes the live segments. A miss folds those same
+bytes. Publication requires a clean read with no warnings, refusals or
+skew deferrals. With unchanged bytes and owner, all admitted operations
+remain admitted as time advances. A backward clock forces a miss.
+`--skip-bad` bypasses both caches. The snapshot uses the fold cache's
+checksum and atomic replacement discipline. An append invalidates the
+listing snapshot and can still reuse the full fold cache's prefix.
 
 ## Consequences
 

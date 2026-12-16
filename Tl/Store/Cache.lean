@@ -280,13 +280,13 @@ private def decIssueData (j : Json) : Option IssueData := do
   some { title, status, priority, assignee, description, notes, slug,
          deferUntil, closeResolution, labels, metadata }
 
-private def encState (s : State) : Json :=
+def encState (s : State) : Json :=
   Json.mkObj [
     ("issues", encOrSet Json.str s.issues),
     ("data", encAMap Json.str encIssueData s.data),
     ("edges", encOrSet encEdge s.edges)]
 
-private def decState (j : Json) : Option State := do
+def decState (j : Json) : Option State := do
   let issues ← decOrSet decStr (← (j.getObjVal? "issues").toOption)
   let data ← decAMap decStr decIssueData (← (j.getObjVal? "data").toOption)
   let edges ← decOrSet decEdge (← (j.getObjVal? "edges").toOption)
@@ -529,6 +529,16 @@ def saveCache (d : Dirs) (c : FoldCache) : TlM Unit := do
   let _ ← liftM ((writeCacheContents d (encodeCache c)).run.toBaseIO)
   return ()
 
+/-- Fold the same bytes used to key a listing snapshot, even during concurrent appends. -/
+def foldSegmentsCached (d : Dirs) (segs : List SegmentData) (skipBad : Bool)
+    (now : Option Nat) (ownReplica : Option String) (persist : Bool) : TlM Loaded := do
+  let cache ← if skipBad then pure none else loadCache d
+  let (loaded, refreshed) := materializeCached segs cache skipBad now ownReplica
+  if persist then
+    if let some c := refreshed then
+      saveCache d c
+  return loaded
+
 /-- The cached read path — `readState` through the fold cache: enumerate →
     read → cached materialize → best-effort persist of the refreshed cache.
     `persist := false` keeps `doctor` a pure diagnostic (the ADR-0016 §3
@@ -538,11 +548,7 @@ def readStateCached (d : Dirs) (skipBad : Bool := false)
     (now : Option Nat := none) (ownReplica : Option String := none)
     (persist : Bool := true) : TlM Loaded := do
   let (segs, notes) ← readSegments d
-  let cache ← if skipBad then pure none else loadCache d
-  let (loaded, refreshed) := materializeCached segs cache skipBad now ownReplica
-  if persist then
-    if let some c := refreshed then
-      saveCache d c
+  let loaded ← foldSegmentsCached d segs skipBad now ownReplica persist
   return { loaded with warnings := notes ++ loaded.warnings }
 
 end Tl.Store

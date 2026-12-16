@@ -200,7 +200,7 @@ private def segsOf (ops : List ParsedOp) : List SegmentData :=
   [{ replicaId := stem
      bytes := (ops.foldl (fun a p => a ++ renderLine p ++ "\n") "").toUTF8 }]
 
-private def timeMs (act : IO Nat) : IO (Nat × Nat) := do
+private def timeMs (act : IO α) : IO (α × Nat) := do
   let t0 ← IO.monoMsNow
   let r ← act
   let t1 ← IO.monoMsNow
@@ -521,10 +521,10 @@ def perfBinaryTests : IO (List Outcome) := do
     let lines := (warm.stdout.splitOn "\n").length
     let mut best := 1000000
     for _ in [0:3] do
-      let (_, ms) ← timeMs (do
-        let out ← IO.Process.output { cmd := exe.toString, args := listArgs dir }
-        unless out.exitCode == 0 do throw (IO.userError out.stderr)
-        pure 0)
+      let (out, ms) ← timeMs (IO.Process.output { cmd := exe.toString, args := listArgs dir })
+      unless out.exitCode == 0 do throw (IO.userError out.stderr)
+      unless out.stdout == warm.stdout do
+        throw (IO.userError s!"warm listing differs from cold output on the {n}-scale fixture")
       best := min best ms
     return (best, lines)
   let workload (log : System.FilePath) (n : Nat) : IO Unit :=
@@ -546,6 +546,18 @@ def perfBinaryTests : IO (List Outcome) := do
         let future := { record with stamp := { record.stamp with hlc := (now + 2 * skewWindowMs) * 2^16 } }
         mixed := mixed.push (renderLine future ++ "\n")
     unless manyReplicas do IO.FS.writeFile (log / (toCrockford 1 13 ++ ".jsonl")) (String.join mixed.toList)
+  -- Keep the rendered set fixed while growing document bytes. A warm listing
+  -- hashes both logs but should skip the heavy JSON bodies in both stores.
+  let documents (log : System.FilePath) (size : Nat) : IO Unit := do
+    let text := String.ofList (List.replicate size 'x')
+    let records := (List.range 128).map fun i =>
+      let record : ParsedOp := {
+        v := 1, op := .create (synthId i) { title := some "doc", description := some (some text) }
+        stamp := ⟨1000000000000 * 2^16, 1, i⟩, actor := none }
+      renderLine record ++ "\n"
+    IO.FS.writeFile (log / (toCrockford 1 13 ++ ".jsonl")) (String.join records)
+  let (light, _) ← run 128 documents
+  let (heavy, heavyLines) ← run 16384 documents
   let (small, _) ← run 500 workload
   let (big, bigLines) ← run 2000 workload
   let mut scaling := []
@@ -557,6 +569,9 @@ def perfBinaryTests : IO (List Outcome) := do
   return [
     check "end-to-end binary: the scaled repo folds (guard against a vacuous timing)"
       (bigLines ≥ 2000) s!"`list --all` emitted {bigLines} lines (expected ≥ 2000)",
+    check s!"warm listing skips large documents ({light}ms vs {heavy}ms)"
+      (heavyLines ≥ 128 && heavy ≤ 4 * light)
+      s!"128 issues with 128-byte vs 16-KiB descriptions took {light}ms vs {heavy}ms",
     ratioRow "end-to-end binary `tl list` (compiled, warm)" small big] ++ scaling
 
 end Tl.Tests

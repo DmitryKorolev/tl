@@ -280,7 +280,8 @@ def View.state (v : View) : State := v.loaded.state
     command's view — the read path, the post-write echo, and `doctor`'s
     diagnostic view — derives
     `rollup`/`present`/`edges`/`pedges`/`prov` and the indexed copies from the
-    same materialized state by exactly this block, so the derivations cannot
+    same inputs here. Listings can supply cached provenance. Full views derive
+    it from the log. The state-derived fields cannot
     drift between the three call sites, and the *relationship* between a field
     and the state it summarizes becomes a property of one pure function rather
     than of three hand-copied `let` chains. `View.rollup_ofLoaded` is what the
@@ -296,13 +297,13 @@ def View.state (v : View) : State := v.loaded.state
     Each collection is bound once and shared with `ViewIndex.of`, so building a
     view stays one pass per collection. -/
 def View.ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
-    (replica : Option Tl.Clock.Replica) (refreshNote : Option String := none) : View :=
+    (replica : Option Tl.Clock.Replica) (refreshNote : Option String := none)
+    (prov : AMap IssueId Prov := provenanceMap loaded.ops) : View :=
   let st := loaded.state
   let rollup := st.effStatusAll
   let present := st.presentIssues
   let edges := st.presentEdges
   let pedges := State.parentEdgesFast st
-  let prov := provenanceMap loaded.ops
   { dirs, loaded, now, replica, rollup, present, edges, pedges, prov,
     idx := ViewIndex.of st.data rollup present edges pedges prov
              st.edges.adds.toList st.edges.removed.toList,
@@ -311,9 +312,10 @@ def View.ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
 /-- A constructed view's `rollup` is the batched rollup of *its own* state — the
     invariant the three construction sites used to carry only by inspection. -/
 theorem View.rollup_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
-    (replica : Option Tl.Clock.Replica) (refreshNote : Option String) :
-    (View.ofLoaded dirs loaded now replica refreshNote).rollup
-      = (View.ofLoaded dirs loaded now replica refreshNote).state.effStatusAll := rfl
+    (replica : Option Tl.Clock.Replica) (refreshNote : Option String)
+    (prov : AMap IssueId Prov := provenanceMap loaded.ops) :
+    (View.ofLoaded dirs loaded now replica refreshNote prov).rollup
+      = (View.ofLoaded dirs loaded now replica refreshNote prov).state.effStatusAll := rfl
 
 /-- Companion field bridges, one per hoisted collection, so a per-row projection
     reads the view it claims to. `present` and `edges` are the state's own
@@ -325,19 +327,22 @@ theorem View.rollup_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
     a property row in `Tests/CliTests.lean`, not by a theorem, and this bridge
     does not supply it. -/
 theorem View.present_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
-    (replica : Option Tl.Clock.Replica) (refreshNote : Option String) :
-    (View.ofLoaded dirs loaded now replica refreshNote).present
-      = (View.ofLoaded dirs loaded now replica refreshNote).state.presentIssues := rfl
+    (replica : Option Tl.Clock.Replica) (refreshNote : Option String)
+    (prov : AMap IssueId Prov := provenanceMap loaded.ops) :
+    (View.ofLoaded dirs loaded now replica refreshNote prov).present
+      = (View.ofLoaded dirs loaded now replica refreshNote prov).state.presentIssues := rfl
 
 theorem View.edges_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
-    (replica : Option Tl.Clock.Replica) (refreshNote : Option String) :
-    (View.ofLoaded dirs loaded now replica refreshNote).edges
-      = (View.ofLoaded dirs loaded now replica refreshNote).state.presentEdges := rfl
+    (replica : Option Tl.Clock.Replica) (refreshNote : Option String)
+    (prov : AMap IssueId Prov := provenanceMap loaded.ops) :
+    (View.ofLoaded dirs loaded now replica refreshNote prov).edges
+      = (View.ofLoaded dirs loaded now replica refreshNote prov).state.presentEdges := rfl
 
 theorem View.pedges_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
-    (replica : Option Tl.Clock.Replica) (refreshNote : Option String) :
-    (View.ofLoaded dirs loaded now replica refreshNote).pedges
-      = (View.ofLoaded dirs loaded now replica refreshNote).state.parentEdges :=
+    (replica : Option Tl.Clock.Replica) (refreshNote : Option String)
+    (prov : AMap IssueId Prov := provenanceMap loaded.ops) :
+    (View.ofLoaded dirs loaded now replica refreshNote prov).pedges
+      = (View.ofLoaded dirs loaded now replica refreshNote prov).state.parentEdges :=
   Tl.Kernel.State.parentEdgesFast_eq _
 
 theorem View.prov_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
@@ -363,9 +368,10 @@ def View.issueData (v : View) (i : IssueId) : IssueData := (v.idx.dataH[i]?).get
     to summarize, so their `pred` characterizations are statements about the
     view's own state and not about an index built from some other one. -/
 theorem View.issueData_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
-    (replica : Option Tl.Clock.Replica) (refreshNote : Option String) (i : IssueId) :
-    (View.ofLoaded dirs loaded now replica refreshNote).issueData i
-      = (View.ofLoaded dirs loaded now replica refreshNote).state.issueData i :=
+    (replica : Option Tl.Clock.Replica) (refreshNote : Option String) (i : IssueId)
+    (prov : AMap IssueId Prov := provenanceMap loaded.ops) :
+    (View.ofLoaded dirs loaded now replica refreshNote prov).issueData i
+      = (View.ofLoaded dirs loaded now replica refreshNote prov).state.issueData i :=
   Tl.Kernel.State.issueDataH_eq _ i
 
 /-- The short display id (ADR-0017 human surface; ADR-0018 ids): `tl-` + the
@@ -401,8 +407,9 @@ def View.effStatus (v : View) (i : IssueId) : EffectiveStatus :=
   ⟨(v.idx.rollupH[i]?).getD (v.state.effectiveStatus i)⟩
 
 theorem View.effStatus_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
-    (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId) :
-    ((View.ofLoaded dirs loaded now replica note).effStatus i).value = loaded.state.effectiveStatus i := by
+    (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId)
+    (prov : AMap IssueId Prov := provenanceMap loaded.ops) :
+    ((View.ofLoaded dirs loaded now replica note prov).effStatus i).value = loaded.state.effectiveStatus i := by
   change ((hashAssoc loaded.state.effStatusAll.toList)[i]?).getD _ = _
   rw [getElem?_hashAssoc_amap]
   exact State.effStatusWith_eq loaded.state i
@@ -509,18 +516,20 @@ def deferredOf (s : State) (now : Nat) (i : IssueId) : Bool :=
   deferredAt (s.issueData i) now
 
 theorem View.deferred_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
-    (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId) :
-    (View.ofLoaded dirs loaded now replica note).deferred i = deferredOf loaded.state now i := by
+    (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId)
+    (prov : AMap IssueId Prov := provenanceMap loaded.ops) :
+    (View.ofLoaded dirs loaded now replica note prov).deferred i = deferredOf loaded.state now i := by
   unfold View.deferred deferredOf
-  rw [View.issueData_ofLoaded]
+  rw [View.issueData_ofLoaded dirs loaded now replica note i prov]
   rfl
 
 theorem View.blocked_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
-    (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId) :
-    (View.ofLoaded dirs loaded now replica note).blocked i =
+    (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId)
+    (prov : AMap IssueId Prov := provenanceMap loaded.ops) :
+    (View.ofLoaded dirs loaded now replica note prov).blocked i =
       blockedOf loaded.state.effStatusAll loaded.state.presentEdges loaded.state i := by
   unfold View.blocked blockedOf blockedUsing
-  rw [View.issueData_ofLoaded]
+  rw [View.issueData_ofLoaded dirs loaded now replica note i prov]
   change (_ && (((State.blocksByTarget loaded.state.presentEdges)[i]?).getD []).reverse.any
     (fun b => !State.blockerDischargedH (hashSetOf loaded.state.presentIssues)
       (hashAssoc loaded.state.effStatusAll.toList) loaded.state b)) = _
@@ -622,9 +631,10 @@ theorem canonicalParentE_eq (v : View) (i : IssueId) (hi : v.state.hasIssue i)
 
 theorem canonicalParentE_ofLoaded (dirs : Dirs) (loaded : Loaded) (now : Nat)
     (replica : Option Tl.Clock.Replica) (note : Option String) (i : IssueId)
-    (present : loaded.state.hasIssue i) :
-    canonicalParentE (View.ofLoaded dirs loaded now replica note) i = loaded.state.canonicalParent i := by
-  apply canonicalParentE_eq (View.ofLoaded dirs loaded now replica note) i present _ rfl rfl
+    (present : loaded.state.hasIssue i)
+    (prov : AMap IssueId Prov := provenanceMap loaded.ops) :
+    canonicalParentE (View.ofLoaded dirs loaded now replica note prov) i = loaded.state.canonicalParent i := by
+  apply canonicalParentE_eq (View.ofLoaded dirs loaded now replica note prov) i present _ rfl rfl
   change bucketBy ((State.parentEdgesFast loaded.state).map _) = _
   rw [State.parentEdgesFast_eq]
   rfl
@@ -735,7 +745,8 @@ def issueObj (v : View) (i : IssueId) : Json :=
 
 /-- The trimmed list/ready row (ADR-0020): selection-driving scalars +
     derived booleans + the two graph counts. -/
-def issueRow (v : View) (i : IssueId) : Json :=
+def issueRow (v : View) (i : IssueId)
+    (updated : Option Nat := (v.issueData i).updatedAtStamp.map (·.hlc)) : Json :=
   let d := v.issueData i
   let pr := v.provFor i
   Json.mkObj <|
@@ -756,7 +767,7 @@ def issueRow (v : View) (i : IssueId) : Json :=
     ++ optField "deferUntil"
         (if v.deferred i then (d.deferUntilOf).map (Json.str ∘ Time.isoOfEpochMs) else none)
     ++ optField "createdAt" (pr.createdAt.map (Json.str ∘ hlcIso))
-    ++ optField "updatedAt" ((d.updatedAtStamp).map (fun st => Json.str (hlcIso st.hlc)))
+    ++ optField "updatedAt" (updated.map (fun h => Json.str (hlcIso h)))
 
 /-- One human line per issue (plain stage-1 output). -/
 def issueLine (v : View) (i : IssueId) : String :=

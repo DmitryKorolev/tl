@@ -24,7 +24,8 @@ structure CmdOut where
     read-time refresh (ADR-0016 §3): absorb any sibling's published changes
     from the shared `refs/tl/log` so a worktree sees its siblings without an
     explicit `tl sync`. Best-effort and lock-free — it never fails the read. -/
-def loadView (dirOverride : Option String) (skipBad : Bool := false) : TlM View := do
+def withReadSnapshot (dirOverride : Option String)
+    (read : Dirs → Option Tl.Clock.Replica → Nat → Option String → TlM α) : TlM α := do
   let d ← discover dirOverride
   let replica ← loadReplica d
   -- the read-time refresh returns a `degraded` reason when it could not run
@@ -35,17 +36,13 @@ def loadView (dirOverride : Option String) (skipBad : Bool := false) : TlM View 
   -- read the ref, not benign contention.
   let refresh ← Tl.Sync.refreshFromRef d (replica.map (·.id))
   let now ← liftSys (fun e => .mk' .internal s!"clock read failed: {e}") nowMs
-  -- skew-check foreign segments against `now` (ADR-0007): a future-dated
-  -- foreign op is deferred from the fold until local time catches up; the
-  -- fold itself runs through the content-keyed cache (ADR-0022)
-  let loaded ← readStateCached d skipBad (some now) (replica.map (·.id))
-  -- the hoisted collections and their indexed copies come from the single pure
-  -- constructor, so each is bound once (`effStatusAll`/`provenanceMap`/
-  -- `parentEdgesFast` run one pass) and each field is provably the summary of
-  -- *this* state (`View.rollup_ofLoaded` and friends)
-  return View.ofLoaded d loaded now replica
-    (refresh.degraded.map (fun r =>
-      s!"served a moment-stale read: could not fully materialize the shared ref ({r})"))
+  read d replica now (refresh.degraded.map (fun r =>
+    s!"served a moment-stale read: could not fully materialize the shared ref ({r})"))
+
+def loadView (dirOverride : Option String) (skipBad : Bool := false) : TlM View :=
+  withReadSnapshot dirOverride fun d replica now refreshNote => do
+    let loaded ← readStateCached d skipBad (some now) (replica.map (·.id))
+    return View.ofLoaded d loaded now replica refreshNote
 
 /-- The disclosure for a skew-deferred op (ADR-0007), shared by the read and
     write paths so neither silently drops a future-dated op (ADR-0008

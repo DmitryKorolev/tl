@@ -1,6 +1,7 @@
 /- Ready and list queries with their shared facets and ranking proofs. -/
 import Tl.Cli.Commands.Sync
 import Tl.Kernel.Ranking
+import Tl.Kernel.Frame
 
 namespace Tl.Cli
 
@@ -212,16 +213,16 @@ theorem mem_readyRanked_iff (v : View) (facets : List ListFacet) (i : IssueId)
     constructor, so nothing is assumed about the view beyond how it was built. -/
 theorem mem_readyRanked_ofLoaded_iff (facets : List ListFacet) (i : IssueId)
     (dirs : Dirs) (loaded : Loaded) (now : Nat) (replica : Option Tl.Clock.Replica)
-    (refreshNote : Option String) :
-    i ∈ readyRanked (View.ofLoaded dirs loaded now replica refreshNote) facets
-      ↔ i ∈ (View.ofLoaded dirs loaded now replica refreshNote).state.ready now
+    (refreshNote : Option String) (prov : AMap IssueId Prov := provenanceMap loaded.ops) :
+    i ∈ readyRanked (View.ofLoaded dirs loaded now replica refreshNote prov) facets
+      ↔ i ∈ (View.ofLoaded dirs loaded now replica refreshNote prov).state.ready now
         ∧ ∀ f ∈ facets, f.active = true → f.pred i = true :=
-  mem_readyRanked_iff _ facets i (View.rollup_ofLoaded dirs loaded now replica refreshNote)
+  mem_readyRanked_iff _ facets i (View.rollup_ofLoaded dirs loaded now replica refreshNote prov)
 
 /-- **No facet can widen `ready`.** `cmdReady` folds its facets over the fast
     workable queue; every survivor is still in the proved `ready` set. Composes
     the AND-law above (a facet only ever removes) with the kernel's refinement
-    bridge `State.readyFast_eq`; `hrollup` is `loadView`'s construction of
+    bridge `State.readyFast_eq`; `hrollup` is `View.ofLoaded`'s construction of
     `v.rollup` (`= v.state.effStatusAll`). -/
 theorem readyFacets_cannot_widen (facets : List ListFacet) (rollup : AMap IssueId Status)
     (s : State) (now : Instant) (i : IssueId) (hrollup : rollup = s.effStatusAll)
@@ -264,16 +265,16 @@ theorem readyRanked_cannot_widen (v : View) (facets : List ListFacet) (i : Issue
   readyFacets_cannot_widen facets v.rollup v.state v.now i hv h
 
 /-- …with the hypothesis discharged at production's only view construction: a
-    view `loadView` built (the only kind `cmdReady` is ever handed) carries the
+    full or cached listing carries the
     batched rollup of its own state, so a facet survivor is a genuine `ready`
     row with nothing assumed about the view beyond how it was built. -/
 theorem readyRanked_cannot_widen_ofLoaded (facets : List ListFacet) (i : IssueId)
     (dirs : Dirs) (loaded : Loaded) (now : Nat) (replica : Option Tl.Clock.Replica)
-    (refreshNote : Option String)
-    (h : i ∈ readyRanked (View.ofLoaded dirs loaded now replica refreshNote) facets) :
-    i ∈ (View.ofLoaded dirs loaded now replica refreshNote).state.ready now :=
+    (refreshNote : Option String) (prov : AMap IssueId Prov := provenanceMap loaded.ops)
+    (h : i ∈ readyRanked (View.ofLoaded dirs loaded now replica refreshNote prov) facets) :
+    i ∈ (View.ofLoaded dirs loaded now replica refreshNote prov).state.ready now :=
   readyRanked_cannot_widen _ facets i
-    (View.rollup_ofLoaded dirs loaded now replica refreshNote) h
+    (View.rollup_ofLoaded dirs loaded now replica refreshNote prov) h
 
 /-- Half of `cmdReady`'s `count`/`items` discipline, at the production
     expression: the reported list is a subsequence of the workable queue, so
@@ -550,6 +551,102 @@ def filterSuffix (clauses : List (String × List String)) (extras : List String)
   if all.isEmpty then ""
   else s!" [filtered by {sanitizeSingle (String.intercalate "; " all)}]"
 
+/- The listing cache is an exact snapshot for these two commands only.
+   Keep activity stamps from the full journal before dropping large bodies.
+   Filters, ranking, staleness, and rendering still run with the current clock. -/
+private structure Listing where
+  view : View
+  updated : Std.HashMap IssueId Nat
+
+private def Listing.row (listing : Listing) (i : IssueId) : Json :=
+  issueRow listing.view i listing.updated[i]?
+
+-- Bump the first component when the projection or its provenance rules change.
+private def listingKey (segs : List SegmentData) (own : Option String) : String :=
+  (Lean.toJson (2, cacheVersion, skewWindowMs, own, segs.map fun sd =>
+    (sd.replicaId, sd.bytes.size, toString (ByteArray.hash sd.bytes)))).compress
+
+private abbrev CachedProv := IssueId × Option (String × Option String) × Option String
+
+private def listingData (data : IssueData) : IssueData :=
+  { data with description := none, notes := Journal.empty, metadata := AMap.empty }
+
+def listingState (s : State) : State :=
+  { s with data := s.data.mapVal fun _ => listingData }
+
+theorem listingState_issueData (s : State) (i : IssueId) :
+    (listingState s).issueData i = listingData (s.issueData i) := by
+  simp only [listingState, State.issueData, AMap.find_mapVal]
+  cases s.data.find i <;> rfl
+
+theorem listingState_effectiveStatus (s : State) (i : IssueId) :
+    (listingState s).effectiveStatus i = s.effectiveStatus i := by
+  refine effectiveStatus_congr (s1 := listingState s) (s2 := s) rfl rfl ?_ i
+  intro j
+  rw [listingState_issueData]
+  rfl
+
+theorem listingState_ready (s : State) (now : Instant) :
+    (listingState s).ready now = s.ready now := by
+  refine ready_congr (s1 := listingState s) (s2 := s) rfl rfl ?_ ?_ ?_ now
+  all_goals
+    intro j
+    rw [listingState_issueData]
+    rfl
+
+private def encodeListing (key : String) (listing : Listing) : String :=
+  let v := listing.view
+  let state := listingState v.state
+  let prov : List CachedProv := v.prov.toList.map fun (id, p) =>
+    (id, p.created.map (fun (st, actor) => (tagOfStamp st, actor)), p.lastClaim.map tagOfStamp)
+  let payload := (Lean.toJson (encState state, prov, listing.updated.toList)).compress
+  let body := key ++ "\n" ++ toString v.now ++ "\n" ++ payload
+  body ++ "\n" ++ toString (ByteArray.hash body.toUTF8)
+
+private def decodeListing (key : String) (d : Dirs) (replica : Option Tl.Clock.Replica)
+    (now : Nat) (refreshNote : Option String) (bytes : ByteArray) : Option Listing := do
+  -- Reject appends and rewrites before parsing the old state or its indexes.
+  let header := (key ++ "\n").toUTF8
+  guard (bytes.extract 0 header.size == header)
+  let [_, timestamp, payload, checksum] := (← String.fromUTF8? bytes).splitOn "\n" | none
+  let body := bytes.extract 0 (bytes.size - checksum.utf8ByteSize - 1)
+  guard (toString (ByteArray.hash body) == checksum)
+  -- With no deferred lines, skew admission persists until the clock moves back.
+  let savedAt ← timestamp.toNat?
+  guard (savedAt ≤ now)
+  let json ← (Json.parse payload).toOption
+  let (stateJson, rows, updated) ←
+    (Lean.fromJson? (α := Json × List CachedProv × List (IssueId × Nat)) json).toOption
+  let state ← decState stateJson
+  let entries ← rows.mapM fun (id, created, claim) => do
+    let created ← created.mapM fun (tag, actor) => do
+      pure (← (stampOfTag tag).toOption, actor)
+    let lastClaim ← claim.mapM fun tag => (stampOfTag tag).toOption
+    pure (id, { created, lastClaim : Prov })
+  let prov ← AMap.ofAscList? entries
+  let loaded := assemble [] state
+  return { view := View.ofLoaded d loaded now replica refreshNote prov
+           updated := Std.HashMap.ofList updated }
+
+private def loadListing (dirOverride : Option String) (skipBad : Bool) : TlM Listing :=
+  withReadSnapshot dirOverride fun d replica now refreshNote => do
+    let own := replica.map (·.id)
+    let (segs, notes) ← readSegments d
+    let eligible := !skipBad && notes.isEmpty
+    let key := if eligible then listingKey segs own else ""
+    if eligible then
+      if let .ok bytes ← (Sys.withFd d.base (d.relCache ++ ".listing") 0 Sys.readAll).toBaseIO then
+        if let some listing := decodeListing key d replica now refreshNote bytes then
+          return listing
+    let loaded ← foldSegmentsCached d segs skipBad (some now) own true
+    let view := View.ofLoaded d { loaded with warnings := notes ++ loaded.warnings } now replica refreshNote
+    let updated := Std.HashMap.ofList (loaded.state.data.toList.filterMap fun (id, data) =>
+      data.updatedAtStamp.map fun st => (id, st.hlc))
+    let listing := { view, updated : Listing }
+    if eligible && loaded.refused.isEmpty && loaded.deferred.isEmpty && loaded.warnings.isEmpty then
+      let _ ← (writeListingCache d (encodeListing key listing)).run.toBaseIO
+    return listing
+
 def cmdReady (dirOverride : Option String) (limit : Nat) (skipBad : Bool) (sync : Bool)
     (labels assignees : List String) (meActor : Option String) : TlM CmdOut := do
   let d ← discover dirOverride
@@ -559,7 +656,8 @@ def cmdReady (dirOverride : Option String) (limit : Nat) (skipBad : Bool) (sync 
       (try (do let (_, _, pn) ← performSync d; pure pn)
        catch e => pure [s!"could not reconcile with the remote ({e.message}) — showing local state; run `tl sync`"])
     else pure []
-  let v ← loadView dirOverride skipBad
+  let listing ← loadListing dirOverride skipBad
+  let v := listing.view
   let notes ← cleanReadNotes v
   -- the proved workable set, then the read facets narrow it (ADR-0020: facets
   -- change membership, never the shape) — `readyRanked`, so the laws proved
@@ -589,7 +687,7 @@ def cmdReady (dirOverride : Option String) (limit : Nat) (skipBad : Bool) (sync 
             s!"Ready: {ranked.length} {noun} with no active blockers{suffix}"
             (if suffix.isEmpty then "nothing is ready"
              else s!"nothing is ready{suffix}")) st
-  let data := (listPayload "items" ranked.length (capped.map (issueRow v))).setObjVal!
+  let data := (listPayload "items" ranked.length (capped.map listing.row)).setObjVal!
                 "staleness" (advisory.elim Json.null Json.str)
   return { data, human := r Style.plain, render := some r, notes := notes ++ syncNotes }
 
@@ -646,7 +744,8 @@ def cmdList (dirOverride : Option String) (limit : Nat) (tree showAll skipBad : 
   -- `--assignee me` matches the resolved current actor; other names match verbatim.
   -- The raw `assignees` (incl. `me`) are kept for the human summary.
   let assigneeTargets := resolveAssigneeTargets parsed.assignees meActor
-  let v ← loadView dirOverride skipBad
+  let listing ← loadListing dirOverride skipBad
+  let v := listing.view
   let notes ← cleanReadNotes v
   -- every issue, oldest first; then by default hide effectively-closed
   -- issues (done/cancelled, incl. rolled-up epics) — `tl ready` shows
@@ -767,7 +866,7 @@ def cmdList (dirOverride : Option String) (limit : Nat) (tree showAll skipBad : 
           String.intercalate "\n" shown
             ++ "\n" ++ footer st summary shown.length allLines.length
     else listRender v capped visible.length summary emptyLine
-  return { data := listPayload "items" visible.length (capped.map (issueRow v))
+  return { data := listPayload "items" visible.length (capped.map listing.row)
            human := r Style.plain, render := some r, notes }
 
 end Tl.Cli
