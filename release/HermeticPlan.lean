@@ -26,8 +26,8 @@ structure Input where
   deriving Repr
 
 def inputs : List Input := [
-  { file := "busybox.apk", url := "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/busybox-static-1.37.0-r20.apk",
-    sha256 := "488ad6efd04b5a722719e79f8e0dcc2c24afd6758867af3ce41b04839e60c74b" },
+  { file := "busybox.apk", url := "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/busybox-static-1.37.0-r23.apk",
+    sha256 := "2023f328ffbe8e1e64f50810efc73dcdfa9063130e9d3ae864f1ff42aedf6b7a" },
   { file := "actionlint.tar.gz", url := "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz",
     sha256 := "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" },
   { file := "shellcheck.tar.xz", url := "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz",
