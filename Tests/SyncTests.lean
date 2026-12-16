@@ -447,7 +447,9 @@ def syncRemoteTests : IO (List Outcome) := do
   IO.FS.createDir originalRemote
   IO.FS.rename bareDir baref
   let _ ← IO.Process.output { cmd := "git", args := #["-C", df.base, "remote", "set-url", "origin", baref] }
-  IO.FS.writeFile (System.FilePath.mk baref / "hooks" / "pre-receive") "#!/bin/sh\nexit 1\n"
+  let pushReason := "fixture refused the incoming push"
+  IO.FS.writeFile (System.FilePath.mk baref / "hooks" / "pre-receive")
+    s!"#!/bin/sh\necho '{pushReason}' >&2\nexit 1\n"
   let _ ← (IO.Process.output { cmd := "chmod", args := #["+x", (System.FilePath.mk baref / "hooks" / "pre-receive").toString] } : IO _)
   -- pin the receiving repo's hooks dir in its own (local) config: a developer's
   -- global `core.hooksPath` would otherwise point receive-pack elsewhere, the
@@ -457,7 +459,7 @@ def syncRemoteTests : IO (List Outcome) := do
   let _ ← runTl (writeRef df [seg ridA "{\"a\":1}\n"] [] none)
   o := o ++ [match ← runTl (syncRemote df) with
     | .error e => check "a hook/policy decline surfaces the real error, not a misleading push-rejected"
-        (e.code != .pushRejected && (e.message.splitOn "declined").length > 1)
+        (e.code == .internal && e.message.contains pushReason)
         s!"code={e.code.wire} msg={e.message}"
     | .ok r => { name := "hook decline → real error", passed := false, msg := s!"unexpectedly ok: {repr r}" }]
   -- (G) a fresh remote + an empty local repo (no ops): nothing to share, so the
@@ -1038,7 +1040,10 @@ def syncHeldRefLockTests : IO (List Outcome) := do
   let hooks := System.FilePath.mk d.base / "fixture-hooks"
   let hook := hooks / "reference-transaction"
   IO.FS.createDirAll hooks
-  IO.FS.writeFile hook "#!/bin/sh\n[ \"$1\" != prepared ]\n"
+  -- Git's diagnostic varies by version. Check that the hook's own reason survives.
+  let vetoReason := "fixture refused the prepared transaction"
+  IO.FS.writeFile hook
+    s!"#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\necho '{vetoReason}' >&2\nexit 1\n"
   let executable ← IO.Process.output {cmd := "chmod", args := #["0700", hook.toString]}
   let configured ← IO.Process.output {cmd := "git", args :=
     #["-C", d.base, "config", "core.hooksPath", hooks.toString]}
@@ -1046,12 +1051,16 @@ def syncHeldRefLockTests : IO (List Outcome) := do
     let old ← refTip d
     writeRefCas d seed [] old
   let finalTip ← runTl (refTip d)
+  let detail := match rejected with
+    | .ok tip => s!"unexpected success {tip}"
+    | .error e => e.message
   rows := rows ++ [check "a rejected ref transaction with an unchanged tip is an error"
     (executable.exitCode == 0 && configured.exitCode == 0 &&
       match initial, rejected, finalTip with
       | .ok old, .error e, .ok (some current) =>
-        old == current && e.code == .internal && e.message.contains "ref updates aborted by hook"
-      | _, _, _ => false)]
+        old == current && e.code == .internal && e.message.contains vetoReason
+      | _, _, _ => false)
+    s!"result={detail}"]
   return rows
 
 /-- A foreign-only difference is a deliberate no-op (ADR-0008): equal
