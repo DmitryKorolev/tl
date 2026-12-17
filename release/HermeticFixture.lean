@@ -107,6 +107,19 @@ def launcherFixture : String :=
   "note \"$([ \"$run_status\" -eq 0 ] && [ \"$run_out\" = 'selected linux-x64' ] && echo 0 || echo 1)\" \\\n" ++
   "  \"an unusable hoisted candidate does not hide an executable nested one\"\n" ++
   "\n" ++
+  "prepare version-conflict Linux x86_64 glibc\n" ++
+  "plant linux-x64 hoisted 0755\n" ++
+  "plant linux-x64 nested 0755\n" ++
+  "printf '#!/bin/sh\\nexit 42\\n' > \"$(binary_path linux-x64 hoisted)\"\n" ++
+  "drive\n" ++
+  "note \"$([ \"$run_status\" -eq 0 ] && [ \"$run_out\" = 'selected linux-x64' ] && echo 0 || echo 1)\" \"the nested pin wins over a conflicting hoisted package\"\n" ++
+  "chmod 0644 \"$(binary_path linux-x64 nested)\"\n" ++
+  "drive\n" ++
+  "note \"$([ \"$run_status\" -eq 1 ] && printf '%s' \"$run_out\" | grep -q 'not executable' && echo 0 || echo 1)\" \"a broken nested pin refuses a conflicting hoisted binary\"\n" ++
+  "rm \"$(binary_path linux-x64 nested)\"\n" ++
+  "drive\n" ++
+  "note \"$([ \"$run_status\" -eq 1 ] && printf '%s' \"$run_out\" | grep -q 'is missing. Reinstall' && echo 0 || echo 1)\" \"an incomplete nested package refuses a conflicting hoisted binary\"\n" ++
+  "\n" ++
   "prepare native-windows MINGW64_NT-10.0 x86_64 glibc\n" ++
   "drive\n" ++
   "note \"$([ \"$run_status\" -eq 1 ] && printf '%s' \"$run_out\" | grep -q WSL2 && echo 0 || echo 1)\" \\\n" ++

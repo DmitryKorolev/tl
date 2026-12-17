@@ -95,19 +95,17 @@ on_musl() {
 
 binary=''
 unusable=''
-for candidate in \
-  "$root/../$pkg/bin/tl" \
-  "$root/node_modules/@taskloop/$pkg/bin/tl"; do
-  if [ -x "$candidate" ]; then
-    binary=$candidate
-    break
-  elif [ -e "$candidate" ]; then
-    # Present but not executable. Reporting this as "not installed" sends the
-    # user to reinstall a package that is already there; the fix is a chmod or
-    # a package manager that preserved the mode.
-    unusable=$candidate
-  fi
-done
+# npm nests the pinned dependency when a different version is hoisted.
+# A broken local package must not silently select that other version.
+package="$root/node_modules/@taskloop/$pkg"
+if [ ! -e "$package" ] && [ ! -L "$package" ]; then
+  package="$root/../$pkg"
+fi
+if [ -x "$package/bin/tl" ]; then
+  binary="$package/bin/tl"
+elif [ -e "$package/bin/tl" ]; then
+  unusable="$package/bin/tl"
+fi
 
 if [ -z "$binary" ] && on_musl; then
   echo "tl: this system uses musl libc, and the published Linux binaries are linked against glibc. tl has no musl build yet, and npm honours the packages' \"libc\": [\"glibc\"] constraint by skipping them — so the platform package was never installed and reinstalling will not install it. Use a glibc-based image (for example node:22-slim rather than node:22-alpine), or build from source with Lean 4." >&2
@@ -116,6 +114,11 @@ fi
 
 if [ -z "$binary" ] && [ -n "$unusable" ]; then
   echo "tl: $unusable exists but is not executable, so tl cannot run it. The package is installed; only its mode is wrong. Run 'chmod +x $unusable', or reinstall with a client that preserves file modes." >&2
+  exit 1
+fi
+
+if [ -z "$binary" ] && { [ -e "$package" ] || [ -L "$package" ]; }; then
+  echo "tl: $package/bin/tl is missing. Reinstall @taskloop/tl with optional dependencies enabled to repair the platform package." >&2
   exit 1
 fi
 
