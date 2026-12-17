@@ -1,23 +1,23 @@
 # Verifying tl releases
 
 GitHub Releases from `DmitryKorolev/tl` are the source of truth for native
-artifacts. [v0.1.0](https://github.com/DmitryKorolev/tl/releases/tag/v0.1.0)
-is published. The commands below pin the identity used by its release workflow.
+artifacts. Check the [published releases](https://github.com/DmitryKorolev/tl/releases)
+for available versions before choosing a package manager.
 
-## How you can get tl in v0.1.0, and how you check it
+## Distribution and verification
 
-Two paths, and no others. `release/plan.json` is the machine-readable statement
-of which channels a release publishes; for v0.1.0 it enables these two:
+The v0.2.0 release plan includes npm and Homebrew alongside GitHub Releases
+and the installer. For v0.1.0 use GitHub Releases or the installer.
 
-- **Download from the GitHub Release** and verify it yourself, with the `cosign`
+- **GitHub Releases** provide signed binaries. Verify downloads with the
   commands below or with `scripts/verify-release-artifacts.sh`.
-- **`install.sh`, piped from curl**, which performs the same two checks before
-  it installs anything.
-
-npm and Homebrew are **not published in v0.1.0**. `@taskloop/tl` and the
-`DmitryKorolev/homebrew-tap` formula are implemented and CI-covered here.
-Enabling either channel requires a manual bootstrap (ADR-0006). For v0.1.0,
-obtain published artifacts from the GitHub Release.
+- **The installer** checks signatures and SHA-256 digests before installation.
+- **Homebrew** checks the download digest and verifies signed release
+  artifacts with cosign. Stable releases update the tap.
+- **npm** publishes the native binaries in platform packages. The `@taskloop/tl` launcher
+  pins their exact versions. npm verifies package integrity and the workflow
+  requests provenance. For independent binary verification, compare the
+  installed platform binary with the corresponding verified release asset.
 
 Each release publishes, besides the per-target binaries: `SHA256SUMS` and its
 Sigstore bundle, a bundle per asset, `release-manifest.json` (the canonical
@@ -155,16 +155,10 @@ discriminates, which a text-equality guard cannot.
 
 `docs/release-prerequisites.md` records the state this pipeline depends on that
 lives outside the repository. Which of it applies follows from the channels
-`release/plan.json` enables: for v0.1.0 the repository must be public, the
-`release` environment must carry its protection rules, and the `v*` tag ruleset
-must be active. The npm packages and the tap credential belong to the deferred
-channels and are not prerequisites of this release.
-
-`tlrelease prereqs` reads the plan and reports those channels'
-rows as *deferred*, in their own class, so they never contribute to its verdict.
+`release/plan.json` enables. Check repository visibility, environment and
+tag protections, the tap and the npm publisher settings before a release.
 
 The audit runs in the signing job before anything is signed. What it cannot
 read is carried in [docs/overview.md](docs/overview.md) as an explicit
 assumption; what it could not *reach* is reported as unchecked and never as
-absent, so a registry outage cannot be mistaken for a prerequisite nobody
-created.
+absent. Missing and unchecked prerequisites both block signing.

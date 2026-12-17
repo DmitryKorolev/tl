@@ -108,7 +108,7 @@ def cliBasicTests : IO (List Outcome) := do
   let mut o : List Outcome := []
   -- version
   o := o ++ [← expectData "version payload" ["version"]
-    (fun j => jStr j "version" == some "0.1.0" && jNat j "logFormat" == some 3)]
+    (fun j => jStr j "version" == some "0.2.0" && jNat j "logFormat" == some 3)]
   -- licenses (ADR-0006): the embedded notice is byte-equal to the repo-root
   -- THIRD-PARTY-LICENSES file (the source of truth — a drifted regeneration
   -- fails here), human output IS the notice (human/json parity), the
@@ -819,7 +819,7 @@ def cliBinaryTests : IO (List Outcome) := do
   let expectedVersion :=
     "{\"schemaVersion\":3,\"ok\":true,\"data\":{\"build\":"
       ++ (Tl.Cli.buildProvenanceJson Tl.Build.current).compress
-      ++ ",\"logFormat\":3,\"version\":\"0.1.0\"}}\n"
+      ++ ",\"logFormat\":3,\"version\":\"0.2.0\"}}\n"
   o := o ++
     [check "version --json envelope bytes" (out.stdout == expectedVersion)
       s!"got {out.stdout}want {expectedVersion}",

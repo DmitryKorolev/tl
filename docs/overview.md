@@ -480,41 +480,19 @@ a workflow does not make the environment exist or protect it, and declaring
 trusted publishing in a comment does not register it with npm. *Which* state
 applies is derived from the channels `release/plan.json` enables, so a channel
 that is switched off carries no assumption here: it has nothing it is supposed
-to have. For the channels v0.1.0 enables, the audit runs before anything is
-signed and verifies what it can — that the repository is public, that the
-`release` environment exists and carries protection rules where its token may
-read them, and that the `v*` tag ruleset is configured. It inspects the actual
-rule types rather than counting them — a required-reviewers rule with somebody
-in it, a deployment policy whose tag patterns cover `v*`, and a tag ruleset that
-is actively enforced and carries a creation restriction — because a count is
-satisfied by a wait timer or an unrelated branch rule. One thing it cannot
-see is carried here rather than assumed silently: that the required reviewer
-is somebody other than whoever pushes the tag (the API exposes who may approve,
-not who will push, and on a single-maintainer repository the two coincide).
-Two more become live only with the channels that need them, and are recorded
-here so enabling a channel is not also a silent widening of what is trusted:
-that each npm package's trusted publisher names this repository, this workflow
-and this environment, with no classic token still able to publish; and that
-`HOMEBREW_TAP_TOKEN` grants write access to the tap and nothing more, and that
-`HOMEBREW_TAP_SIGNING_KEY`, the tap signer's private key, is held only in the
-release environment and by whoever publishes by hand. The npm
-ones have no public API; a secret's scope is not readable from a workflow. Each is a *live*
-assumption — protection rules and trusted publishers can be reconfigured
-without any commit here — so the audit is re-run before every release and after
-any permission change, not once. An audit that cannot reach the API reports the
-row as *unchecked* rather than as absent, because the two call for opposite
-responses: the npm, Homebrew-tap and tag-ruleset rows separate a 404 from any
-other status, so an unreachable registry or a 5xx on a ruleset never reads as a
-prerequisite nobody created. A channel `release/plan.json` defers produces
-neither answer — its rows are *deferred*, in their own class, and never
-contribute to the verdict. **An unchecked row does not stop the release**, and
-that is a deliberate gap rather than a property: several rows are permanently
-unchecked because no API exposes them, so failing on `unchecked` would fail
-every run. The consequence is that a transient outage silently demotes a
-verified prerequisite to a carried assumption for that release, and nothing
-distinguishes "could not check it this time" from "cannot be checked at all".
-Recorded here rather than papered over; closing it means giving the two a
-separate class, the way a deferred channel got one. What follows if an assumption fails is bounded and stated: without the environment protections, anyone able to create a `v*` tag
+to have. Before signing, the audit checks public visibility, required
+reviewers, tag-only deployment policies, tag creation restrictions and
+existence of the Homebrew tap. Missing prerequisites and operational errors
+both stop the release. A carried assumption remains visible in the report
+and does not block signing.
+
+The operator checks the npm package names and per-package trusted publisher
+settings separately. The audit cannot confirm who will approve a particular
+run, the effective scope of the tap credential, or the match between the
+protected signing key and the reviewed public record. The tap publisher
+checks that match before publication. See [release prerequisites](release-prerequisites.md)
+for the checks to repeat before tagging. Without the environment protections,
+anyone able to create a `v*` tag
 can make this workflow sign, with an identity every verifier accepts, whatever
 commit that tag points at; the ancestry check in the `sign` job is a backstop
 that sees what the tag points at and never who pushed it.
@@ -558,7 +536,7 @@ Independent verification covers the full downloaded asset set's signatures,
 SHA-256 digests and signed manifest. Signature-enabled installer smoke checks
 cover all three Supported targets; the Linux x86-64 check uses emulation.
 Intel macOS is Best-effort, with native build and smoke coverage in the workflow.
-npm and Homebrew remain deferred.
+That release provides no evidence of live npm or Homebrew publication.
 
 This evidence covers the successful GitHub distribution path. Binary-to-source
 reproducibility and complete coverage of live-service failures remain outside
@@ -576,7 +554,7 @@ public process tests own the release decisions and their evidence.
 
 The shell policy carries one additional platform-scoped assumption. The pinned
 inner Linux container can establish that no forbidden interpreter exists for
-the Linux-exercised GitHub-only policy and adapter paths. It cannot establish
+the Linux-exercised core policy and adapter paths. It cannot establish
 the same fact for an actual macOS-only branch of `install.sh`: hosted macOS has
 absolute interpreter paths the job cannot remove. The npm launcher is not part
 of this residual; its post-pack bytes and every injected platform/libc branch

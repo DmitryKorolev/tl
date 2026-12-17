@@ -50,6 +50,23 @@ You can also download binaries from [GitHub Releases](https://github.com/DmitryK
 See [VERIFYING.md](VERIFYING.md) for manual verification, or
 [build from source](#build-from-source).
 
+### Package managers
+
+For v0.2.0 and later, once the release appears on the corresponding channel,
+choose one of the following commands. The npm launcher needs optional
+dependencies enabled. The Homebrew formula installs cosign.
+
+```sh
+npm install -g @taskloop/tl@0.2.0
+```
+
+```sh
+brew install DmitryKorolev/tap/tl
+```
+
+Check the installed version with `tl version`. For v0.1.0 use the installer
+or GitHub Releases.
+
 ## The work loop
 
 A session with the current binary (only `init`'s one-time setup hints are

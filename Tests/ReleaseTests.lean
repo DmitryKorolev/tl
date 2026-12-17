@@ -23,6 +23,7 @@ import Tl.Build.Provenance
 import Tl.Cli.Commands
 import Tl.Hash.Sha256
 import release.Model
+import release.TapSigning
 
 namespace Tl.Tests
 
@@ -148,12 +149,9 @@ def releasePlanTests : IO (List Outcome) := do
   let mut outs := [
     check "release plan: release/plan.json parses as JSON" true,
     checkEq "release plan: every ADR-0006 channel has exactly one row" rows.length 4]
-  -- v0.1.0 publishes through these two and defers the other two. The values are
-  -- pinned rather than merely read: VERIFYING.md tells users npm and Homebrew
-  -- are not published, and flipping a channel on without revisiting that
-  -- sentence would make the document wrong in the direction users act on.
+  -- Pin the channels advertised in the verification guide.
   for (channel, wantEnabled) in
-      [("github-release", true), ("installer", true), ("npm", false), ("homebrew", false)] do
+      [("github-release", true), ("installer", true), ("npm", true), ("homebrew", true)] do
     match named channel with
     | none => outs := outs ++ [check s!"release plan: '{channel}' has a row" false
         s!"release/plan.json has no row for the channel {channel}"]
@@ -194,6 +192,10 @@ def releasePlanTests : IO (List Outcome) := do
        | .error message, _ => [message]
        | _, .error message => [message])
       []]
+  let signerPath := "release/tap-signer.json"
+  let signer := (← readRequired signerPath) >>= Release.TapSigning.Signer.parse signerPath
+  outs := outs ++ [check "release plan: the tap signer record parses" signer.isOk
+    (match signer with | .ok _ => "" | .error message => message)]
   -- The user-facing half. A reader deciding how to install tl reads this
   -- sentence, so it is the one that must not outlive the decision behind it.
   let verifying ← readRequired ("VERIFYING.md" : FilePath)
@@ -201,9 +203,9 @@ def releasePlanTests : IO (List Outcome) := do
   | .error e => outs := outs ++ [check "release plan: VERIFYING.md is readable" false e]
   | .ok content =>
       outs := outs ++ [
-        check "release plan: VERIFYING.md says npm and Homebrew are not published yet"
-          (has content "npm and Homebrew are **not published in v0.1.0**")
-          "VERIFYING.md no longer states which channels v0.1.0 publishes through"]
+        check "release plan: VERIFYING.md describes both package channels"
+          (has content "The v0.2.0 release plan includes npm and Homebrew")
+          "VERIFYING.md no longer states which channels v0.2.0 publishes through"]
   return outs
 
 /-! ## Privileged release jobs are reachable only from a pushed tag
@@ -1056,7 +1058,7 @@ def buildProvenanceTests : IO (List Outcome) := do
   let out := Tl.Cli.cmdVersion
   let compiled := Tl.Build.current
   outs := outs ++ [
-    checkEq "tl version: product version" (jStr out.data "version") (some "0.1.0"),
+    checkEq "tl version: product version" (jStr out.data "version") (some "0.2.0"),
     checkEq "tl version: log format" ((jGet out.data "logFormat").bind (·.getNat?.toOption)) (some 3),
     check "tl version: the build object is present" (jGet out.data "build").isSome
       "tl version --json lost its build provenance",

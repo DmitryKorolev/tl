@@ -1,45 +1,7 @@
 {
   "comment": [
-    "Which distribution channels this release actually publishes, machine-readable.",
-    "ADR-0006 describes how each channel works; this file says which of them are",
-    "switched on right now, and it is the only place that answer is written.",
-    "",
-    "It exists because 'designed' and 'published' had no distinguishing mark. The",
-    "prerequisite audit demanded five npm packages and a Homebrew tap before any",
-    "release could proceed, the release policy ran their gates, and the workflow",
-    "held jobs for them — so a GitHub-only first release was blocked by state that",
-    "nothing about it needed. A disabled channel must contribute no prerequisite",
-    "and no job: 'missing' is a defect report, and a channel nobody is publishing",
-    "has no defect.",
-    "",
-    "Read by tlrelease. The release workflow's publish jobs are derived from it",
-    "today: the workflow-plan command writes framed channel decisions, the",
-    "gates job publishes them as outputs, and each deferred channel's publish",
-    "job gates on its own. The prerequisite audit derives from it too: a deferred",
-    "channel's rows are reported as 'deferred', in their own class, and never",
-    "contribute to its verdict. The release profile selects enabled channel gates.",
-    "The ci profile exercises every channel on every commit so a",
-    "channel that is switched off does not rot while it waits (ADR-0006).",
-    "Enabling a channel also requires its manual bootstrap and separate runtime",
-    "evidence: the current stripped CI job exercises the GitHub-only plan and",
-    "cannot run enabled npm or Homebrew gates without changing that job's scope.",
-    "",
-    "`enabled` and `plannedFor` are exclusive by construction: an enabled channel",
-    "is being published now and has no future version to name, and a disabled one",
-    "must name the release it is planned for so deferral cannot decay into",
-    "abandonment. tlrelease refuses a row carrying both or neither, and",
-    "`plannedFor` must parse as a version — 'later' and 'banana' are non-empty",
-    "strings and neither is a commitment anything can be checked against.",
-    "",
-    "`github-release` is a row but not a switch: tlrelease refuses a plan that",
-    "disables it. Every other channel serves the same bytes it publishes, so",
-    "turning it off would not describe a smaller release, it would describe none",
-    "and leave the other channels pointing at artifacts nothing published.",
-    "",
-    "`installer` has no publish job, because install.sh is served from this",
-    "repository rather than pushed anywhere. Its row records that the path is",
-    "offered and documented; VERIFYING.md and the installer's own presence are",
-    "what a test checks it against."
+    "GitHub publishes the signed assets. The installer and package managers consume those binaries.",
+    "The release workflow and prerequisite audit read these rows. Disabled channels require a future plannedFor version."
   ],
   "channels": [
     {
@@ -54,15 +16,13 @@
     },
     {
       "channel": "npm",
-      "enabled": false,
-      "plannedFor": "0.2.0",
-      "note": "Deferred. Trusted publishing is configured per package and npm only allows it for a package that already exists, so the first release cannot authenticate: enabling this channel requires a five-package manual bootstrap (tlrelease npm-bootstrap) publishing an immutable placeholder version by hand, then registering this repository, workflow and environment as each package's trusted publisher. None of that is a prerequisite for publishing a GitHub Release."
+      "enabled": true,
+      "note": "Publish platform packages before the launcher. Use latest for stable releases and next for prereleases."
     },
     {
       "channel": "homebrew",
-      "enabled": false,
-      "plannedFor": "0.2.0",
-      "note": "Deferred. Requires the DmitryKorolev/homebrew-tap repository to exist and a HOMEBREW_TAP_TOKEN secret in the protected release environment granting write access to it, plus the tap signer: release/tap-signer.json and its private key as HOMEBREW_TAP_SIGNING_KEY in the same environment. Formula/tl.rb remains a generated placeholder checked against the native renderer while the channel is off, so turning it on is a tap plus a credential rather than new code."
+      "enabled": true,
+      "note": "Publish the formula in a signed tap commit for stable releases. Render a preview for prereleases."
     }
   ]
 }

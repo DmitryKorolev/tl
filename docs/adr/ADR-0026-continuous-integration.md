@@ -34,7 +34,7 @@ for its hash-pinned Git build.
 The graph is:
 
 1. `release-policy`, building the separately scoped `tlrelease` executable;
-2. `hermetic-release`, running the GitHub-only policy and retained adapters in
+2. `hermetic-release`, running the core policy and retained adapters in
    a runtime-stripped inner container;
 3. `homebrew-formula`, needing Homebrew rather than a Lean toolchain;
 4. `build-and-test` on Ubuntu and macOS;
@@ -248,43 +248,15 @@ fail before its silence is believed. What replaces that arm for a gate that has
 moved into `tlrelease` is a suite in `lake exe tltest` driving the command over
 planted inputs — the same evidence, from outside the thing it tests.
 
-### The policy has two profiles, because it gates two different things
+### Policy profiles and runtime isolation
 
-`tlrelease policy --profile release --strict` is the release gate: exactly the
-checks standing between a defect and a *published* artifact through the channels
-`release/plan.json` enables — the GitHub Release, the installer, and the
-artifact verifier. It is what `release.yml` runs on the tagged commit and what a
-rehearsal runs.
-
-`tlrelease policy --profile ci --strict` is repository hygiene: it includes
-Homebrew formula parsing and the native npm suite even while their channels are
-disabled. The registry invokes npm validation with cache, userconfig and
-globalconfig paths beneath a regular-file blocker; subprocess tests observe
-all three poisoned inputs and cleanup. This closes the former unowned npm
-workflow-step gap. Tests cover all four npm/Homebrew enablement combinations
-through the public policy listing as well as the shared selection function.
-The exact shell inventory is mandatory in both profiles; ShellCheck receives its
-three survivors directly. `tlrelease homebrew-syntax --root .` discovers every
-tracked formula fixture and runs Ruby separately for each, refusing an empty set.
-
-The split is a prerequisite of ADR-0006's dependency budget rather than a
-tidying of it. That budget forbids `python`, `python3`, `ruby`, `brew`, `node`
-and `npm` on any path reachable from an enabled channel, and one profile could
-not both enforce the budget and keep the deferred channels covered: measured
-under failing PATH shims, thirteen of the old policy's twenty-one gates invoked
-`python3` or `ruby`. Five were the npm and Homebrew gates, which the split
-removes from the release profile outright; the rest were v0.1 gates whose
-generators have since moved into `tlrelease`.
-
-A gate for a disabled channel is *absent* from the release profile rather than
-skipped-as-passing, because a skip is a report about this run and absence is a
-statement about the release. Selection is a typed decision from the plan:
-enabling a channel adds its gate to the release profile. Both execution and
-listing use that same decision, whose characterization theorem is pinned.
-The current hermetic job targets the GitHub-only plan. Enabling npm or Homebrew
-also requires separating that runtime-stripped evidence from the enabled
-channel's packaging environment; adding those runtimes to the stripped image
-would erase the dependency-boundary claim it exists to test.
+The strict `core` profile runs the shared gates inside the stripped image.
+The `release` profile adds the enabled package channels for both tag and
+rehearsal runs. The `ci` profile checks every channel regardless of plan.
+All three enforce the shell inventory. Homebrew syntax requires Ruby and
+the npm suite needs Node and npm. Those tools stay outside the stripped
+image. Each public profile listing and its execution use the same gate
+selection. Subprocess tests cover all four package channel combinations.
 
 A gate whose *tool* is absent is a different decision, owned by `release/Policy.lean`.
 Its characterization theorems and injected-runner/subprocess tests cover tool

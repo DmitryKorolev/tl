@@ -95,7 +95,7 @@ jobs:
       # Both workflows use the typed registry. This profile selects enabled
       # channels from the release plan; CI exercises deferred channels too.
       # --strict makes a missing tool a failed gate. CI's stripped container
-      # independently executes this profile without the forbidden runtimes.
+      # runs the shared core gates without the forbidden runtimes.
       # Restore-only. ci.yml's policy is that only protected main saves the
       # shared caches; a tag build consumes them and saves nothing.
       - name: restore mathlib olean archives
@@ -147,12 +147,6 @@ jobs:
       - name: no tracker id in a tracked artifact
         run: ./.lake/build/bin/tlrelease task-id-lint --root .
 
-      # Before anything is built or signed: the scripts this workflow is about
-      # to run, read for an invocation of python, python3, ruby, brew, node or
-      # npm. A release that stops at an interpreter the operator's machine does
-      # not have, or at a runtime for a channel it deliberately defers, fails
-      # after the tag exists — which is the one point at which it cannot be
-      # undone by fixing the commit.
       - name: trust boundary (lake exe tlverify)
         run: lake exe tlverify
       - name: test (lake exe tltest)

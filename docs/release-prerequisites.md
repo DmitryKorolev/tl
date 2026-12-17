@@ -32,12 +32,7 @@ A plan the audit cannot *read* is a third answer again: those rows come back
 *unchecked*, never *deferred*. "Off" is a decision somebody made, and a file
 nobody could parse is not evidence of one.
 
-For **v0.1.0** — the GitHub Release and the installer (ADR-0006) — that means
-sections 0, 2 and 3 apply. Section 1 (npm) and section 4 (the Homebrew tap)
-belong to channels not published in v0.1.0 and are not prerequisites of that
-release. They are written up now because enabling a channel is exactly the
-moment its bootstrap has to be done, and a procedure discovered then is a
-procedure improvised.
+The v0.2.0 plan enables all four channels. Check every section before tagging.
 
 ## Before a hosted rehearsal
 
@@ -109,9 +104,7 @@ A manual release rehearsal does not produce all the CI check names below.
 Before requiring CI for direct pushes, exercise the candidate-to-`main` path
 with the chosen checks on GitHub.
 
-The repository must be public for the v0.1.0 release: both enabled channels
-serve from GitHub Release assets. The visibility change is a prerequisite of
-publication, not the first step of the readiness review.
+The repository must be public before publication so users can fetch release assets.
 
 ### Protect `main` before accepting public contributions
 
@@ -143,77 +136,34 @@ Release-tag and environment protections below are separate requirements.
 
 ### 1. Bootstrap the five npm packages — *only when the npm channel is enabled*
 
-Not a prerequisite of v0.1.0: `release/plan.json` has npm disabled, so the
-release workflow runs no npm job and the audit reports a single `deferred` row
-for this whole section rather than five missing packages. This section
-is the procedure for the release that turns the channel on.
+The launcher is `@taskloop/tl`. Its four platform packages are
+`@taskloop/tl-bin-darwin-arm64`, `@taskloop/tl-bin-darwin-x64`,
+`@taskloop/tl-bin-linux-arm64` and `@taskloop/tl-bin-linux-x64`.
 
-`--tag bootstrap` is npm's documented way of publishing without moving
-`latest`, and that is the mechanism relied on. It is nonetheless *checked*
-rather than assumed: the audit reads each package's `dist-tags.latest` and
-refuses `0.0.0`, because the consequence of being wrong — every
-`npm install @taskloop/tl` resolving to a package with no binary in it — is the
-one thing this whole bootstrap exists to avoid, and nothing in this repository
-has ever observed a first publish. If it fires, `npm dist-tag rm <package>
-latest` under 2FA is the repair; the placeholder version itself stays
-published, which is harmless once nothing resolves to it.
-
-npm configures trusted publishing **per package**, and only for a package that
-already exists. None of `@taskloop/tl`, `@taskloop/tl-bin-darwin-arm64`,
-`@taskloop/tl-bin-darwin-x64`, `@taskloop/tl-bin-linux-arm64` or
-`@taskloop/tl-bin-linux-x64` exists yet, so the first tagged release with this
-channel enabled cannot authenticate: it would publish the GitHub Release and
-then fail at `npm publish`, leaving the release red with its artifacts already
-public. Deferring the channel rather than racing that bootstrap is what keeps
-the first release from carrying an unrelated way to fail.
-
-There is no way to pre-register trust for a name that does not exist, so the
-2FA publish is manual. Everything around it is not:
+For a new namespace only, generate placeholders with the following command.
 
 ```sh
 tlrelease npm-bootstrap --root . --identity release/identity.json \
   --targets release/targets.json --output /tmp/tl-bootstrap
 ```
 
-That builds the five placeholder packages at version `0.0.0`, each carrying
-`LICENSE`, `THIRD-PARTY-LICENSES`, a README explaining what it is, and an
-executable that exits non-zero saying so; and prints the exact `npm publish`
-commands, in publication order with the launcher last. Do not hand-roll it. The
-obvious reading of "publish 0.0.0 from a local checkout" does not work: the
-platform directories hold no binary and no licence files until a staging step
-puts them there, so the tarballs would contain a README and a manifest and
-nothing else, and the default dist-tag is `latest`, so those empty placeholders
-would be what `npm install @taskloop/tl` resolved to until the first real
-release.
+Publish missing placeholders under 2FA in the printed order, launcher last.
+Version `0.0.0` contains no usable binary. The registry may set `latest`
+to this placeholder even when publishing under `bootstrap`. Leave existing
+versions in place. Never advertise the placeholders as an installation path.
 
-Then:
+Before tagging, check each package with `npm view <package> dist-tags`.
+In the package settings confirm an active GitHub Actions trusted publisher
+for this repository, workflow filename `release.yml`, environment `release`,
+with direct publication allowed. Check pending configurations for expiry.
+Require 2FA and disable bypass tokens. The prerequisite audit carries these
+npm checks as assumptions. It does not inspect the registry or publisher UI.
 
-1. Run the printed `npm publish … --tag bootstrap` commands under 2FA, from an
-   account that owns the `@taskloop` scope. The `bootstrap` tag is deliberate —
-   no user resolves it.
-2. On npmjs.com, for each package, add a trusted publisher: this repository,
-   the workflow filename `release.yml`, and the `release` environment. Allow
-   direct `npm publish` for each connection; newly created publishers otherwise
-   allow staged publishing by default, while this workflow calls `npm publish`.
-   The environment must match: both `sign` and `publish-npm` declare
-   `environment: release`, and npm treats the environment as part of the
-   trusted-publisher configuration, so a publisher registered without one — or
-   with a different one — will not authenticate.
-3. Remove any classic automation token that could publish these packages, so
-   the OIDC path is the only one.
-4. Run `tlrelease prereqs` and confirm the npm rows pass.
-5. Only then create the first release tag.
-
-The placeholder `0.0.0` versions stay published: unpublishing is restricted and
-would in any case free nothing. The audit refuses a release while `latest`
-still points at one.
-
-One consequence of publishing over OIDC, worth knowing before a retry: trusted
-publishing authorizes `npm publish` and no other registry mutation, so the
-release job cannot move a dist-tag. It sets the tag as part of publishing, and
-on a resumed run it *reads* the tag and stops with the exact `npm dist-tag add`
-command if it points somewhere else. That command is a manual, 2FA step by
-necessity, not by choice.
+Stable publication sets `latest` with the publish command. Prereleases use
+`next`. After publication, check every published package's tag and install
+the launcher from a clean directory. On retry, a matching version with a
+stale tag stops publication. Follow the reported manual repair command
+under 2FA and retry. This workflow has no separate tag-editing permission.
 
 ### 2. Create and protect the `release` environment
 
@@ -242,10 +192,6 @@ ancestry check — that the tagged commit is on `origin/main` — is a backstop 
 not a substitute: it sees what the tag points at, never who pushed it.
 
 ### 4. Create the Homebrew tap and its credential — *only when the Homebrew channel is enabled*
-
-Not a prerequisite of v0.1.0, for the same reason as section 1: with the
-channel disabled there is no `publish-homebrew` job, and the audit reports a
-single `deferred` row for this section rather than auditing the tap.
 
 `DmitryKorolev/homebrew-tap` must exist with a `Formula/` directory, and the
 `HOMEBREW_TAP_TOKEN` secret must hold a token with write access to it.
@@ -282,12 +228,9 @@ commits" rule is not an allowlist of this signer.
 
 ## Before every release
 
-When enabling npm or Homebrew, also split the hermetic policy evidence by
-channel: the current stripped job runs the complete GitHub-only release profile
-and deliberately lacks npm and Ruby. The native release profile adds an enabled
-channel's validation gates, so changing the plan alone will make that strict
-job refuse. Keep GitHub-only evidence in the stripped image and exercise each
-new channel in its required packaging environment before enabling it.
+Run the stripped Linux core checks, the full release policy and the native
+package-manager checks. Confirm all build legs and their smoke tests in a
+branch rehearsal before tagging.
 
 - The tag is a SemVer `v` tag whose version matches every copy
   (`tlrelease version-consistency --root . --tag <tag>` —
@@ -313,15 +256,9 @@ tag or that line and leaves the rest of the namespace open. This matters
 because a
 count of protection rules is satisfied by a wait timer and a count of rulesets
 by an unrelated branch rule. It also distinguishes "not found" from "could not
-read" on the rows where the two have different remedies — each npm package, the
-Homebrew tap, and the `release` environment separate a 404 from any other
-status, and a tag ruleset the API could not read is reported as unchecked
-rather than counted as absent. The repository-visibility and deployment-policy
-rows report any failure as unchecked without separating the 404, which is the
-same fail-closed direction. An unreachable registry or a 5xx is never reported
-as a prerequisite nobody created. Collapsing those two would abort a
-correct release on a transient 5xx, with a remedy telling the operator to
-create something that already exists.
+read" for the Homebrew tap and release environment. A failed API read
+blocks release as unchecked. Investigate connectivity before changing
+configuration. Check npm separately as described above.
 
 What remains genuinely out of reach:
 
@@ -332,6 +269,7 @@ relying on it.
 | Assumption | Why it cannot be checked here | Owner | Applies |
 |---|---|---|---|
 | The required reviewer is not the same person who pushes the tag | The API exposes who may approve, not who will push; on a single-maintainer repository the two coincide by definition | repository admin | always |
+| All required npm names exist | The audit queries GitHub only. Check the registry separately. | npm org owner | npm enabled |
 | Each npm package's trusted publisher names *this* workflow and environment | npm exposes no public API for a package's trusted-publisher configuration | npm org owner | npm enabled |
 | No classic automation token can still publish the packages | Same | npm org owner | npm enabled |
 | `HOMEBREW_TAP_TOKEN` grants write access to the tap and nothing else | A secret's scope is not readable from a workflow | repository admin | Homebrew enabled |

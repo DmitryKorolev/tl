@@ -663,15 +663,11 @@ def collectRows (ask : GithubClient) (reachable : IO (Except String Unit))
         rows := rows.push carriedTokenRow
         rows := rows.push carriedSigningKeyRow
       if wanted .npmPackages then
-        -- The registry is npm's boundary, not gh's, and this release does not
-        -- reach it: the npm channel is deferred for v0.1, so these rows are
-        -- unreachable today. They are carried rather than checked because
-        -- reaching them would put `npm` on the v0.1 dependency path, which the
-        -- budget forbids — and the npm port is where they get a real check.
+        -- The signing job audits GitHub. Registry checks run separately.
         rows := rows.push
           { kind := .npmPackages
             summary := "the npm packages exist"
-            outcome := .carried "npm configures trusted publishing only for a package that already exists, so the names are bootstrapped by hand before the channel is enabled (docs/release-prerequisites.md). Checking them here would put npm on the v0.1 dependency path." }
+            outcome := .carried "npm configures trusted publishing only for a package that already exists, so the names are bootstrapped by hand before the channel is enabled (docs/release-prerequisites.md). Check each package with npm view before releasing." }
         rows := rows.push
           { kind := .npmTrustedPublishing
             summary := "trusted publishing is configured for each npm package"

@@ -433,10 +433,10 @@ private def documentTests : IO (List Outcome) := do
     let digest ← Sha256.parse "d" digestText
     let facts ← sampleFacts
     PublishedTarget.of facts target digest build
-  -- The deferral deadline, against the committed plan. `none` means a fixture
+  -- The deferral deadline, against a plan with two deferred channels. `none` means a fixture
   -- stopped parsing, which must not read as "no stale deferrals".
   let staleAt (text : String) : Option (List String) :=
-    match plan, Version.parse "current" text with
+    match ReleasePlan.parse "fixture" (planOf defaultPlanRows), Version.parse "current" text with
     | .ok plan, .ok current => some ((plan.staleDeferrals current).map (fun row => row.1.wire))
     | _, _ => none
   let mut outs := [
@@ -526,10 +526,10 @@ private def documentTests : IO (List Outcome) := do
     check "documents: an unknown target is not found"
       (targets.toOption.bind (·.find? "solaris-sparc") |>.isNone),
     check "documents: the committed plan parses" plan.toOption.isSome (errorOf plan),
-    check "documents: the plan enables exactly the GitHub release and the installer"
-      (plan.toOption.map (·.enabledChannels) == some [.githubRelease, .installer]),
-    check "documents: npm and Homebrew are deferred in the committed plan"
-      (plan.toOption.map (fun p => p.enabled .npm || p.enabled .homebrew) == some false),
+    check "documents: the committed plan enables all four channels"
+      (plan.toOption.map (·.enabledChannels) == some [.githubRelease, .installer, .npm, .homebrew]),
+    check "documents: no package channel is deferred at 0.2.0"
+      (plan.toOption.map (fun p => !p.enabled .npm || !p.enabled .homebrew) == some false),
     check "documents: the committed identity parses" identity.toOption.isSome (errorOf identity),
     check "documents: the identity's owner is the tap namespace"
       (identity.toOption.map (·.owner) == some "DmitryKorolev"),
@@ -698,7 +698,7 @@ private def documentTests : IO (List Outcome) := do
       (sampleTarget "linux-x64" .supported).linkAuditAsset "link-audit-linux-x64.txt",
     -- The deferral deadline. A deferral to a release that has shipped is a
     -- channel that was forgotten rather than postponed.
-    checkEq "documents: the committed plan has no expired deferral at 0.1.0"
+    checkEq "documents: the fixture has no expired deferral at 0.1.0"
       (staleAt "0.1.0") (some []),
     checkEq "documents: a deferral to the release being cut has expired"
       (staleAt "0.2.0") (some ["npm", "homebrew"]),
@@ -1134,10 +1134,10 @@ private def planCommandTests : IO (List Outcome) := do
     runCommand "plan-channels" [(base / "absent.json").toString]
   let (channelsBroken, _, channelsBrokenErr) ← runCommand "plan-channels" [brokenPath]
   let (channelsUsage, _, _) ← runCommand "plan-channels" [planPath, "extra"]
-  -- The committed plan defers npm and Homebrew to 0.2.0, so 0.1.0 is ahead of
+  -- The fixture defers npm and Homebrew to 0.2.0, so 0.1.0 is ahead of
   -- nothing and 0.2.0 has caught up with both.
-  let (aheadStatus, aheadOut, _) ← runCommand "plan-deferrals" [planPath, "v0.1.0"]
-  let (bareStatus, _, _) ← runCommand "plan-deferrals" [planPath, "0.1.0"]
+  let (aheadStatus, aheadOut, _) ← runCommand "plan-deferrals" [stalePath, "v0.1.0"]
+  let (bareStatus, _, _) ← runCommand "plan-deferrals" [planPath, "0.2.0"]
   let (expiredStatus, _, expiredErr) ← runCommand "plan-deferrals" [stalePath, "v0.2.0"]
   -- Cutting the release candidate: 0.2.0 is still ahead of 0.2.0-rc.1, which
   -- is the comparison a triple-only ordering got wrong.
@@ -4405,7 +4405,7 @@ private def policyListTests : IO (List Outcome) := do
     -- as "the names come first, in order" rather than as the whole stream, so
     -- this stays a report a human reads.
     checkEq "policy-list: one name per line, in registry order"
-      (((listOut.splitOn "\n").filter (!·.isEmpty)).dropLast) (Policy.gateNames .release false),
+      (((listOut.splitOn "\n").filter (!·.isEmpty)).dropLast) (Policy.gateNames .ci false),
     check "policy-list: the last line is the command's own summary"
       ((((listOut.splitOn "\n").filter (!·.isEmpty)).getLastD "").startsWith "tlrelease policy-list:")
       listOut,
@@ -5454,6 +5454,9 @@ private def npmPublishTests : IO (List Outcome) := do
     check "npm-publish: that refusal says exactly one package was expected"
       (contains twoKeyedErr "described 2 packages") twoKeyedErr,
     checkEq "npm-publish: --plan reports a lagging dist-tag rather than refusing" lagPlanStatus 0,
+    check "npm-publish: a lagging tag is excluded from fully matched packages"
+      (contains lagPlanOut "0 already match, 1 need tag repair" &&
+       contains keyedOut "1 already match, 0 need tag repair") lagPlanOut,
     check "npm-publish: and says a manual repair would be needed"
       (contains lagPlanOut "manual dist-tag repair") lagPlanOut,
     checkEq "npm-publish: a dist-tag read that failed is not read as unset" tagBrokenStatus 1,

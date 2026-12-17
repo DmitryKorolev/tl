@@ -690,7 +690,7 @@ private def entriesOf (digester : Digester) (root : String) (packed : List Packe
 
 /-- Where a dist-tag currently points, or `none` when it is unset.
 
-    A *read*, never a write. OIDC trusted publishing authorizes `npm publish`
+    A *read*, never a write. This workflow is configured to allow `npm publish`
     and no other registry mutation, so this job has no credential for `npm
     dist-tag add` and attempting one would turn the single path that recovers a
     partial publish into a guaranteed failure. Reading is a public registry GET
@@ -1049,12 +1049,20 @@ private def stagedIdentity (directory : String) : Decision (String × String) :=
     return (← nonEmptyStringField cursor root "name",
             ← nonEmptyStringField cursor root "version")
 
+/-- A matching tarball can still require a registry tag repair on retry. -/
+private inductive SurveyState where
+  | absent
+  | identical
+  | repairTag
+  | conflict
+  deriving BEq
+
 /-- What a survey established about one package, and what remains to be done
     about it. -/
 private structure Surveyed where
   name : String
   directory : String
-  state : VersionState
+  state : SurveyState
   /-- What the survey has to say about it, whatever happens next. -/
   line : String
 
@@ -1126,9 +1134,9 @@ private def surveyOne (args : PublishArgs) (spec : Spec) (digester : Digester)
                  line := s!"{name}@{spec.version} is already published, matches this staging tree, and '{distTag}' points at it" }
       let where? := pointsAt.getD "<unset>"
       if args.plan then
-        return { name, directory, state := .identical
+        return { name, directory, state := .repairTag
                  line := s!"{name}@{spec.version} is already published and matches, but '{distTag}' points at {where?} — a manual dist-tag repair would be needed" }
-      decline s!"{name}@{spec.version} is published and matches this staging tree, but the '{distTag}' dist-tag points at {where?}. Everyone resolving that tag gets the wrong version. This job publishes over OIDC trusted publishing, which authorizes 'npm publish' and no other registry mutation, so it cannot move the tag: run it by hand under 2FA — 'npm dist-tag add {name}@{spec.version} {distTag}' — and re-run this job to confirm."
+      decline s!"{name}@{spec.version} is published and matches this staging tree, but the '{distTag}' dist-tag points at {where?}. Everyone resolving that tag gets the wrong version. This workflow is configured to allow 'npm publish' and no other registry mutation, so it cannot move the tag: run it by hand under 2FA — 'npm dist-tag add {name}@{spec.version} {distTag}' — and re-run this job to confirm."
   | .absent =>
       return { name, directory, state := .absent
                line := s!"{name}@{spec.version} is not on the registry" }
@@ -1187,10 +1195,14 @@ private def publishDecision (args : PublishArgs) : Decision String := do
   let mut published := 0
   let mut planned := 0
   let mut matched := 0
+  let mut repairs := 0
   for row in surveyed do
     match row.state with
     | .identical =>
         matched := matched + 1
+        lines := lines ++ [row.line]
+    | .repairTag =>
+        repairs := repairs + 1
         lines := lines ++ [row.line]
     | .absent =>
         if args.plan then
@@ -1211,7 +1223,7 @@ private def publishDecision (args : PublishArgs) : Decision String := do
       return .ok ())
   let report := String.join (lines.map fun line => s!"\n  {line}")
   if args.plan then
-    return s!"--plan only: {planned} package(s) would be published under '{description.npm.distTag}', {matched} already match{report}"
+    return s!"--plan only: {planned} package(s) would be published under '{description.npm.distTag}', {matched} already match, {repairs} need tag repair{report}"
   return s!"{published} published, {matched} already present and matching, under the '{description.npm.distTag}' dist-tag{report}"
 
 private def publishCommand : Command :=
@@ -1335,7 +1347,7 @@ private def bootstrapDecision (args : BootstrapArgs) : Decision String := do
     Then register this repository, its release workflow and its environment as the trusted publisher of each of {String.intercalate ", " names} on npmjs.com, and enable the channel in release/plan.json. \
     The placeholder versions stay published afterwards — unpublishing is restricted and would free nothing. \
     Check 'npm dist-tag ls' for each package before you finish: npm sets 'latest' on a package's first publish whatever --tag says, and a 'latest' left pointing at {placeholderVersion} is what everyone installing {spec.launcher} would get until the first real release. \
-    Nothing checks that for you: 'tlrelease prereqs' carries the npm rows rather than reading the registry, because that would put npm on the v0.1 dependency path."
+    Verify latest after stable publication. The prerequisite audit carries the npm rows without reading the registry."
 
 private def bootstrapCommand : Command :=
   optionCommand "npm-bootstrap"

@@ -103,7 +103,7 @@ load/style/audit over all four — because a channel that is built but switched
 off is exactly the code nothing else exercises, and it must not rot while it
 waits. The cost is that `--strict` demands `npm` and `ruby` on a
 machine running the policy, whichever channels are enabled; ADR-0026 records the
-release-profile split that would separate the two.
+profile selection used by the release and core checks.
 
 ### v0.1.0 channel scope
 
@@ -134,20 +134,23 @@ The target is an internal deadline: at that version or later, the release gate
 requires enabling the channel or moving its target forward. A channel can be
 enabled in an earlier release once its prerequisites are met.
 
+### v0.2.0 channel scope
+
+The plan enables both package channels alongside the GitHub release and
+installer. The signed manifest provides the target set and digests. Publish
+native npm packages first and the launcher last. Only stable releases update
+the tap. A prerelease renders a preview formula and uses the npm `next` tag.
+The tap publisher checks each outgoing commit against the reviewed signer.
+A repository rule requiring signed commits cannot enforce this particular
+signer. The publisher's check applies only to commits it pushes.
+
 ### Dependency budget for the enabled channels
 
-No path reachable from the GitHub-release workflow, `install.sh`,
-`scripts/verify-release-artifacts.sh`, or the strict release policy may invoke
-`python`, `python3`, `ruby`, `brew`, `node`, or `npm`. Lean owns JSON parsing,
-typed decisions, manifest and metadata generation, prerequisite classification,
-SBOM generation and identity-pin generation, through the separately built
-`tlrelease` executable. [ADR-0028](ADR-0028-release-machinery-architecture.md)
-refines the steady-state boundary: exactly
-`install.sh`, `scripts/verify-release-artifacts.sh`, and `npm/tl/bin/tl` remain
-as narrow POSIX-shell bootstrap or runtime adapters. The broader shell
-orchestration and its two enforcement arms described below remain mandatory
-migration machinery until that typed cutover lands; they are not the target
-architecture.
+The shared release tools, installed launcher, installer and standalone verifier
+remain independent of Python, Ruby, Homebrew, Node and npm. The strict core
+profile tests this in a stripped image. Native packaging checks and publication
+use the corresponding ecosystem tools. The release profile includes both
+sets of checks for this plan (ADR-0026 and ADR-0028).
 
 Three kinds of dependency, and the budget binds only the first:
 
