@@ -12,31 +12,27 @@ namespace Policy
 
 /-! ## Which run this is -/
 
-/-- The two policy profiles.
-
-    They are not a narrowing of convenience. `release` is what the release
-    workflow runs against the tagged commit, and ADR-0026's dependency boundary
-    forbids `python`, `python3`, `ruby`, `brew`, `node` and `npm` on any path it
-    reaches; `ci` additionally runs the gates for channels that are built but
-    switched off, each of which invokes one of those. A deferred channel's gates
-    are therefore *absent* from the release profile rather than skipped: a skip
-    is a report about this run, and absence is a statement about the release. -/
+/-- CI checks every channel. Release adds enabled package checks to the
+    shared gates. The stripped Linux worker runs just those shared gates
+    under the core profile, even when a release also publishes packages. -/
 inductive Profile where
+  | core
   | ci
   | release
   deriving DecidableEq, Repr
 
 def Profile.wire : Profile → String
+  | .core => "core"
   | .ci => "ci"
   | .release => "release"
 
-def Profile.all : List Profile := [.ci, .release]
+def Profile.all : List Profile := [.core, .ci, .release]
 
 def Profile.parse (what : String) (text : String) : Except String Profile :=
   match Profile.all.find? (·.wire == text) with
   | some profile => .ok profile
   | none =>
-      .error s!"{what}: '{text}' is not a policy profile. Pass 'ci' — every gate, including the ones for channels this release defers — or 'release', the v0.1 release path, which does not have them."
+      .error s!"{what}: '{text}' is not a policy profile. Pass 'ci' for all gates, 'release' for the enabled channels, or 'core' for the shared gates."
 
 /-- Whether this run is checking a tagged commit.
 
@@ -597,7 +593,7 @@ private def listArguments (options : Options) : Except String (Profile × Bool) 
 
 open Policy in
 private def listCommand : Command :=
-  optionCommand "policy-list" "--profile <ci|release> [--tag]"
+  optionCommand "policy-list" "--profile <core|ci|release> [--tag]"
     "Name the gates a profile runs, one per line, in the order it runs them."
     ["--profile", "ci"] listOptions listArguments listDecision
 
@@ -637,7 +633,7 @@ private def runDecision (args : RunArgs) : Decision String := do
 
 open Policy in
 private def runCommand : Command :=
-  optionCommand "policy" "--profile <ci|release> [--strict] [--tag]"
+  optionCommand "policy" "--profile <core|ci|release> [--strict] [--tag]"
     "Run one profile's gates, in order, and refuse unless every one of them passed."
     ["--profile", "release", "--strict"] runOptions runArgs runDecision
 

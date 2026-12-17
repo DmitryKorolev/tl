@@ -242,9 +242,9 @@ def workerWith (world : World) (root scratch : String) : Decision String := do
   steps world.exec evidenceCalls
   let planText ← ofIO (world.read "/workspace/release/plan.json")
   let plan ← ofExcept (ReleasePlan.parse "release/plan.json" planText)
-  let expected := (Policy.selectedGates .release false plan).length
-  checkedCompletion world.exec { tool := "/scratch/tools/tlrelease", args := #["policy", "--profile", "release", "--strict"], timeoutMs := 600000 }
-    ("tlrelease policy: " ++ Policy.successSummary expected .release)
+  let expected := (Policy.selectedGates .core false plan).length
+  checkedCompletion world.exec { tool := "/scratch/tools/tlrelease", args := #["policy", "--profile", "core", "--strict"], timeoutMs := 600000 }
+    ("tlrelease policy: " ++ Policy.successSummary expected .core)
   checkedCompletion world.exec { tool := "/scratch/launcher-suite", args := #[], timeoutMs := 600000 } launcherCompletion
   return completion
 

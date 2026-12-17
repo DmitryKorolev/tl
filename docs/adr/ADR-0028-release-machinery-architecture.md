@@ -938,3 +938,14 @@ it is still needed before the atomic deletion.
   administration is repository tooling with substantial I/O and external-tool
   behavior. Coupling it to `tl` would enlarge the shipped surface and blur the
   proved-product boundary without strengthening artifact trust.
+
+## Packaging checks for enabled channels
+
+The stripped Linux worker runs the strict `core` profile from the same gate
+registry as CI and release. It reads the real plan and requires every shared
+gate to complete without the six prohibited runtimes. Its evidence covers the
+shared tools and adapters. The release workflow uses the strict `release`
+profile for both rehearsal and tag builds, adding Ruby syntax and real npm
+packaging when their channels are enabled. CI runs both channel checks for
+every plan and exercises Homebrew on macOS. A core pass alone cannot qualify
+a release.

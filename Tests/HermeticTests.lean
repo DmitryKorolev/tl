@@ -13,7 +13,7 @@ private def refused {α : Type} (result : Except String α) (needle : String := 
   | .ok _ => false
 
 private def planFixture : String :=
-  "{\"channels\":[{\"channel\":\"github-release\",\"enabled\":true},{\"channel\":\"installer\",\"enabled\":true},{\"channel\":\"npm\",\"enabled\":false,\"plannedFor\":\"0.2.0\"},{\"channel\":\"homebrew\",\"enabled\":false,\"plannedFor\":\"0.2.0\"}]}"
+  "{\"channels\":[{\"channel\":\"github-release\",\"enabled\":true},{\"channel\":\"installer\",\"enabled\":true},{\"channel\":\"npm\",\"enabled\":true},{\"channel\":\"homebrew\",\"enabled\":true}]}"
 
 private def workerFixture (trace : IO.Ref (List Call)) (fault : String := "") : World := {
   exec := fun call => do
@@ -27,9 +27,11 @@ private def workerFixture (trace : IO.Ref (List Call)) (fault : String := "") : 
     if call.tool == "/scratch/launcher-suite" then
       return answer (if fault == "completion" then "" else launcherCompletion ++ "\n")
     if call.tool == "/scratch/tools/tlrelease" then
+      if call.args != #["policy", "--profile", "core", "--strict"] then
+        return .error "unexpected hermetic policy invocation"
       return answer (if fault == "policy-empty" then "" else if fault == "policy-count" then
-        "tlrelease policy: 0 gate(s) passed in the release profile\n" else
-        "tlrelease policy: 6 gate(s) passed in the release profile\n" ++ (if fault == "policy-tail" then "later\n" else ""))
+        "tlrelease policy: 0 gate(s) passed in the core profile\n" else
+        "tlrelease policy: 6 gate(s) passed in the core profile\n" ++ (if fault == "policy-tail" then "later\n" else ""))
     return answer,
   read := fun path => pure <| if path.endsWith "plan.json" then
     if fault == "plan-read" then .error "unreadable plan" else .ok (if fault == "plan-malformed" then "{}" else planFixture)

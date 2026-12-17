@@ -569,7 +569,7 @@ order, and rejects unregistered secret consumers and output writers. Its parser
 and subprocess tests establish local control flow; hosted OIDC and publication
 are evidenced by the linked release run.
 
-Both policy profiles enforce `tlrelease shell-inventory --root .`: the union of
+All three policy profiles enforce `tlrelease shell-inventory --root .`: the union of
 tracked `.sh` paths and recognized shell shebangs must equal the three reviewed
 adapters, each with exact `#!/bin/sh`, and unreadable candidates refuse. The native policy and workflow schemas, adapter action budgets and
 public process tests own the release decisions and their evidence.
@@ -601,7 +601,7 @@ inner image receives only a read-only checkout and separate writable scratch
 and libc-observation mounts, with no network, container-engine socket, ambient
 credentials, capabilities, or privilege gain. It proves the six forbidden
 runtimes fail PATH lookup and are absent from the image filesystem, validates
-the digest manifest and positive tool inventory, then runs the strict release
+the digest manifest and positive tool inventory, then runs the strict core
 profile and the three retained-adapter suites. The npm-launcher suite uses
 the launcher extracted from a real npm pack, checked against the tracked bytes,
 and injected uname and

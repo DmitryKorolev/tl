@@ -156,6 +156,13 @@ def workflowPolicyTests : IO (List Outcome) := do
     let plan ← match ReleasePlan.parse "fixture" planText with
       | .ok plan => pure plan
       | .error message => throw (IO.userError message)
+    let core ← IO.Process.output {
+      cmd := binary.toString, cwd := some fixture,
+      args := #["policy-list", "--profile", "core"] }
+    let coreNames := ((core.stdout.splitOn "\n").filter (!·.isEmpty)).dropLast
+    rows := rows ++ [checkEq s!"core policy parses for {npm}/{brew}" core.exitCode 0,
+      checkEq s!"core policy retains every shared gate for {npm}/{brew}" coreNames
+        ((Policy.gates.filter (·.channel.isNone)).map (·.name))]
     let selected := Policy.selectedGates .release false plan
     let observed ← IO.Process.output {
       cmd := binary.toString, cwd := some fixture,

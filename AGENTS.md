@@ -156,10 +156,10 @@ CI gates (mirror these locally before declaring done):
   toolchain; the rule, scope predicate and the registry lookup are covered in
   `Tests/ReleaseToolTests.lean`, over a corpus of the shapes a leak takes and
   over planted checkouts through the command itself. The native policy registry
-  now owns the deferred npm suite, including its poisoned configuration paths.
+  now owns the npm suite, including its poisoned configuration paths.
 - `lake exe tlrelease policy --profile ci --strict` — the release policy, which is
   its own required CI job and is *not* implied by the four gates above. One
-  registry, two profiles, and `tlrelease policy-list --profile ci` names its CI gates.
+  registry, three profiles, and `tlrelease policy-list --profile ci` names its CI gates.
   It runs the native installer and standalone verifier public-process corpora,
   the exact three-adapter shell inventory, ShellCheck over those adapters,
   actionlint and the native workflow authority guard, Ruby formula syntax, and
@@ -169,14 +169,11 @@ CI gates (mirror these locally before declaring done):
   missing; without it, a missing `shellcheck` or `ruby` is a smaller policy
   rather than a broken run. Touching anything under `scripts/`, `release/`,
   `npm/`, `Formula/`, `install.sh` or `.github/workflows/` means running it.
-- The profiles differ in one thing, and it is the ADR-0026 v0.1 dependency
-  boundary: no path the GitHub-only release reaches may invoke `python`,
-  `python3`, `ruby`, `brew`, `node` or `npm`. `--profile ci` (what
-  `ci.yml` runs) always includes Homebrew and npm validation;
-  `--profile release` selects those gates only when enabled by the plan. For
-  the current GitHub-only plan they are
-  absent rather than skipped, because a skip is a report about this run and
-  absence is a statement about the release. The exact shell inventory requires only
+- The `core` profile runs the shared gates inside the stripped Linux image.
+  The `release` profile adds the gates for channels enabled in the plan.
+  The `ci` profile always validates Homebrew and npm. The release workflow
+  must use the full release profile for both rehearsals and tags.
+  The exact shell inventory requires only
   `install.sh`, `scripts/verify-release-artifacts.sh`, and `npm/tl/bin/tl`, each
   with exact `#!/bin/sh`. It unions tracked `.sh` paths and tracked regular files
   with recognized shell shebangs, refuses unreadable candidates, and has no
@@ -191,7 +188,7 @@ CI gates (mirror these locally before declaring done):
   deleted. `Tests/ReleaseDriftTests.lean` still refuses a backticked invocation
   that the tool's own parser rejects. In backticks, name a command or write an
   invocation that works; a fragment is what rots.
-- A `hermetic-release` job runs the strict GitHub-only release profile and the
+- A `hermetic-release` job runs the strict core profile and the
   installer, standalone-verifier, and npm-launcher public suites inside one
   digest-pinned inner Linux container. Its checkout is read-only; scratch and
   the injected libc-observation directory are separate writable mounts; the
