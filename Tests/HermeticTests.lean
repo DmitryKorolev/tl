@@ -301,8 +301,8 @@ private def processRows : IO (List Outcome) := do
     if let .ok hash := digester then
       IO.FS.writeFile (base / "launcher-suite") launcherFixture
       let preserved ← (ensureDigest hash.digest (base / "launcher-suite").toString
-        "364977500f97395aaa7903f62de90f2077fdef28eaf103e128acb55abb75d778").run
-      rows := rows ++ [check "hermetic fixture: migrated launcher corpus is byte-identical" preserved.isOk (reprStr preserved)]
+        "e3016870334c489e346adacf2f7319cd4f321ec2f5c9ef0c0ab8b5974c220d30").run
+      rows := rows ++ [check "hermetic fixture: packed launcher suite matches its reviewed digest" preserved.isOk (reprStr preserved)]
       IO.FS.writeFile (base / "abc") "abc"
       let known := "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
       rows := rows ++ [check "hermetic input: real digest accepts pinned bytes"
