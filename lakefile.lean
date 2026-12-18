@@ -24,15 +24,15 @@ package tl where
 meta if (get_config? releaseOnly) != some "true" then
   require batteries from git
     "https://github.com/leanprover-community/batteries" @
-    -- The rev mathlib's v4.36.0 manifest pins
-    "b4b25a3886a16daacaf6615c2eea7170a6e8f458"
+    -- The rev mathlib's v4.37.0 manifest pins
+    "18769424d1fbdc9c879be31a1c59d2f3aa5622b1"
 
 meta if (get_config? releaseOnly) != some "true" then
   require mathlib from git
     "https://github.com/leanprover-community/mathlib4" @
-    -- v4.36.0 (matching the toolchain); ADR-0009 escape hatch, scoped to the
+    -- v4.37.0 (matching the toolchain); ADR-0009 escape hatch, scoped to the
     -- finite-graph lemmas for thms 5/6/10 + rollup fuel-adequacy
-    "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+    "b19a33db3379b26e9dd8e640ee93c4f0548fca0a"
 
 @[default_target] lean_lib Tl
 

@@ -30,12 +30,12 @@ def stampCommit : String := ""
 def stampDirty : Bool := false
 
 /-- The `lean-toolchain` pin the binary was compiled with. -/
-def stampToolchain : String := "leanprover/lean4:v4.36.0"
+def stampToolchain : String := "leanprover/lean4:v4.37.0"
 
 /-- The SHA-256 of `lake-manifest.json`, lowercase hex: the identity of the
     resolved dependency set (ADR-0009 pins are immutable commits, so this
     digest fixes every dependency revision at once). -/
 def stampManifestDigest : String :=
-  "3fcc2e90caa241207af7c9f73162ad14e968dbbf85ec6e94c3893d04522fd098"
+  "89c3d1b264e61854ea1f9d0cea7f27c9a80c4c15b059d84926aa946f391a3438"
 
 end Tl.Build

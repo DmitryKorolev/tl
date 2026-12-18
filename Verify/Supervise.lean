@@ -81,15 +81,14 @@ def superviseWorkerWith
     (runWorker : System.FilePath → IO IO.Process.Output)
     (protocol : CompletionProtocol)
     (worker : System.FilePath) (forwardOutput : Bool := true) : IO UInt32 := do
-  -- A missing worker does not raise: `IO.Process.output` reports the failed
-  -- exec as status 255, which would otherwise be diagnosed as trust findings.
+  -- Diagnose missing workers before attempting to spawn them.
   unless ← worker.pathExists do
     IO.eprintln s!"{protocol.label} supervisor: no worker at {worker}. Build it with `{protocol.buildCommand}`, then run it as `{protocol.runCommand}` from the tl checkout."
     return 1
   let spawned ← try
       pure (some (← runWorker worker))
     catch error => do
-      IO.eprintln s!"{protocol.label} supervisor: could not run the worker at {worker}: {error}. Rebuild it with `{protocol.buildCommand}`, then rerun `{protocol.runCommand}` from the tl checkout."
+      IO.eprintln s!"{protocol.label} supervisor: could not execute the worker at {worker}: {error}. Restore its executable permission or rebuild it with `{protocol.buildCommand}`, then rerun `{protocol.runCommand}` from the tl checkout."
       pure none
   let some result := spawned | return 1
   if forwardOutput then

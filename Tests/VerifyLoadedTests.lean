@@ -25,7 +25,7 @@ private def hasNamePrefix (prefixName : Name)
 private def rawProcessReferences (env : Environment) (modules : Array Name) :
     Array (Name × Name) :=
   let entryPoints := #[`IO.Process.spawn, `IO.Process.output, `IO.Process.run,
-    `Tl.Sync.runBounded]
+    `IO.Process.binOutput, `Tl.Sync.runBounded]
   (declarationNamesOf env modules).flatMap fun caller =>
     (env.find? caller).elim #[] fun info =>
       (axiomEdges info).filterMap fun callee =>
@@ -198,7 +198,8 @@ private unsafe def verifyLoadedTestsRequired (sysroot : System.FilePath) :
         transportReferences.contains (`Tl.Sync.gitIdentityEmail, `Tl.Sync.runBounded)),
     check "stored process audit detects Lean's convenience process entry points"
       (toolchainReferences.contains (`Lean.findSysroot, `IO.Process.run) &&
-        toolchainReferences.contains (`IO.Process.run, `IO.Process.output)),
+        toolchainReferences.contains (`IO.Process.run, `IO.Process.binOutput) &&
+        toolchainReferences.contains (`IO.Process.output, `IO.Process.binOutput)),
     check "Lean's kernel-checking bypass still accepts a forged proof of False"
       forged.toOption.isSome
       (match forged with | .error e => e | .ok _ => ""),

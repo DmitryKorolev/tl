@@ -591,7 +591,7 @@ theorem View.parents_eq (v : View) (i : IssueId)
   unfold State.parentEdges State.parentsOf
   rw [List.map_filterMap, List.filter_filterMap, List.map_filterMap,
     map_filter_eq_filterMap]
-  apply List.filterMap_congr
+  apply List.filterMap_congr rfl
   intro e _
   obtain ⟨f, t, k⟩ := e
   show Option.map (fun p => p.2) (Option.filter (fun p => p.1 == i)
