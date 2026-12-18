@@ -20,21 +20,40 @@ writes merge without git conflicts or lost updates.
 
 ## Install
 
-Install the latest stable release on macOS or Linux (including WSL2):
+Choose an installation method for macOS or Linux (including WSL2).
+Apple silicon and Linux arm64/x86-64 (glibc) are supported; Intel macOS is best-effort.
+Using `tl` requires Git 2.29 or newer. On Ubuntu 20.04, upgrade
+from the stock Git 2.25 before syncing.
+
+### Homebrew
+
+```sh
+brew install DmitryKorolev/tap/tl
+```
+
+The formula installs cosign and verifies the release signatures and SHA-256 digest.
+
+### npm
+
+```sh
+npm install -g @taskloop/tl
+```
+
+Requires Node.js 18 or newer. Keep optional dependencies enabled so npm
+installs the native binary for your platform.
+
+### Shell installer
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/DmitryKorolev/tl/main/install.sh | sh
 ```
-
-Apple silicon and Linux arm64/x86-64 are supported; Intel macOS is best-effort.
 
 The installer needs `curl`, [cosign](https://github.com/sigstore/cosign/releases)
 on your `PATH`, and either `sha256sum` or `shasum`. It selects the binary for
 your platform, verifies its Sigstore signatures and SHA-256 digest, and installs
 it to `~/.local/bin`. When available, the companion `THIRD-PARTY-LICENSES`
 file goes in `~/.local/share/tl` by default; `tl licenses` also prints the
-notices. Using `tl` requires Git 2.29 or newer. On Ubuntu 20.04, upgrade
-from the stock Git 2.25 before syncing.
+notices.
 
 If `~/.local/bin` is not on your `PATH`, add
 `export PATH="$HOME/.local/bin:$PATH"` to your shell profile.
@@ -43,29 +62,16 @@ To choose a release or destination, set the variables on `sh`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/DmitryKorolev/tl/main/install.sh | \
-  TL_VERSION=v0.1.0 TL_INSTALL_DIR="$HOME/bin" sh
+  TL_VERSION=v0.2.0 TL_INSTALL_DIR="$HOME/bin" sh
 ```
+
+### Other installation methods
 
 You can also download binaries from [GitHub Releases](https://github.com/DmitryKorolev/tl/releases).
 See [VERIFYING.md](VERIFYING.md) for manual verification, or
 [build from source](#build-from-source).
 
-### Package managers
-
-For v0.2.0 and later, once the release appears on the corresponding channel,
-choose one of the following commands. The npm launcher needs optional
-dependencies enabled. The Homebrew formula installs cosign.
-
-```sh
-npm install -g @taskloop/tl@0.2.0
-```
-
-```sh
-brew install DmitryKorolev/tap/tl
-```
-
-Check the installed version with `tl version`. For v0.1.0 use the installer
-or GitHub Releases.
+Check the installed version with `tl version`.
 
 ## The work loop
 
