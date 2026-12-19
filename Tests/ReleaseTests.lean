@@ -1058,7 +1058,7 @@ def buildProvenanceTests : IO (List Outcome) := do
   let out := Tl.Cli.cmdVersion
   let compiled := Tl.Build.current
   outs := outs ++ [
-    checkEq "tl version: product version" (jStr out.data "version") (some "0.2.0"),
+    checkEq "tl version: product version" (jStr out.data "version") (some "0.2.1"),
     checkEq "tl version: log format" ((jGet out.data "logFormat").bind (·.getNat?.toOption)) (some 3),
     check "tl version: the build object is present" (jGet out.data "build").isSome
       "tl version --json lost its build provenance",

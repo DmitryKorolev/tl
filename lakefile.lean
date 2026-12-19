@@ -13,7 +13,7 @@ import Lake
 open Lake DSL
 
 package tl where
-  version := v!"0.2.0"
+  version := v!"0.2.1"
   -- Mathlib requires module-system consumers as of 4.35.0. Keep this
   -- project's existing visibility semantics until a deliberate migration.
   allowNonModules := true

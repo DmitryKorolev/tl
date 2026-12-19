@@ -62,7 +62,7 @@ To choose a release or destination, set the variables on `sh`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/DmitryKorolev/tl/main/install.sh | \
-  TL_VERSION=v0.2.0 TL_INSTALL_DIR="$HOME/bin" sh
+  TL_VERSION=v0.2.1 TL_INSTALL_DIR="$HOME/bin" sh
 ```
 
 ### Other installation methods

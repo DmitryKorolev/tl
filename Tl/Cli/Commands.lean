@@ -22,7 +22,7 @@ open Lean (Json)
 
 /-- The product version (keep in lockstep with lakefile.lean's package
     version; `tl version` is the single user-facing source). -/
-def productVersion : String := "0.2.0"
+def productVersion : String := "0.2.1"
 
 /-- The `build` object of `tl version --json`. `commit` is `null` rather than
     `""` for a development build: an agent branching on provenance should get a
