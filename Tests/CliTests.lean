@@ -1061,6 +1061,43 @@ private def gitEnvMatrixRows (exe : System.FilePath) : IO (List Outcome) := do
          "-c", "user.name=ci", "commit", "-q", "--no-verify", "-m", "seed"]
   let _ ← spawn ["init"] [] (some a)
   let _ ← spawn ["create", "probe task"] [] (some a)
+  -- Recover a fresh linked worktree without a remote or a prior task ID.
+  -- Use a separate repository so publishing and initializing a sibling cannot
+  -- change the routing matrix's initial ref or repo-wide auto-sync config.
+  let onboarding := tmp / "onboarding"
+  git tmp ["init", "-q", onboarding.toString]
+  git onboarding ["-c", "commit.gpgsign=false", "-c", "user.email=ci@example.test",
+    "-c", "user.name=ci", "commit", "--allow-empty", "-q", "--no-verify", "-m", "seed"]
+  let sourceInit ← spawn ["init", "--json"] [] (some onboarding)
+  let sourceCreate ← spawn ["create", "onboarding probe", "--json"] [] (some onboarding)
+  let published ← spawn ["sync", "--local", "--json"] [] (some onboarding)
+  let original ← spawn ["ready", "--json"] [] (some onboarding)
+  let remotes ← gitOut onboarding ["remote"]
+  let freshWorktree := tmp / "onboarding-sibling"
+  git onboarding ["worktree", "add", freshWorktree.toString]
+  let missingProject ← spawn ["ready", "--json"] [] (some freshWorktree)
+  let missingJson := (Json.parse missingProject.stdout).toOption.getD Json.null
+  let hint := (jSub missingJson "error" "message").getD ""
+  let absentAfterReady := !(← (freshWorktree / ".tl").pathExists)
+  let initialized ← spawn ["init", "--json"] [] (some freshWorktree)
+  let recovered ← spawn ["ready", "--json"] [] (some freshWorktree)
+  let ids (out : IO.Process.Output) : List String :=
+    let json := (Json.parse out.stdout).toOption.getD Json.null
+    let data := (jGet json "data").getD Json.null
+    if jBool json "ok" == some true && jNat data "count" == some 1 then
+      (jArr data "items").filterMap (fun j => jStr j "id")
+    else []
+  o := o ++ [
+    check "fresh linked worktree returns no-project and teaches local recovery"
+      (missingProject.exitCode == 3 && jSub missingJson "error" "code" == some "no-project" &&
+        hint.contains "run `tl init` at the project root and retry" &&
+        hint.contains "without a remote" && absentAfterReady) missingProject.stdout,
+    check "initialization recovers original ready task IDs without a remote"
+      (sourceInit.exitCode == 0 && sourceCreate.exitCode == 0 &&
+        remotes.exitCode == 0 && remotes.stdout.trimAscii.isEmpty &&
+        published.exitCode == 0 && original.exitCode == 0 && initialized.exitCode == 0 &&
+        recovered.exitCode == 0 && (ids original).length == 1 && ids recovered == ids original)
+      s!"{published.stdout}\n{original.stdout}\n{initialized.stdout}\n{recovered.stdout}"]
   let bGitDir := (b / ".git").toString
   -- (1) repository routing: GIT_DIR must not publish A's data into B
   let s1 ← spawn ["sync", "--json"] [("GIT_DIR", some bGitDir)] (some a)

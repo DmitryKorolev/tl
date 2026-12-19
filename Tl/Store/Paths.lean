@@ -298,7 +298,8 @@ def discover (override : Option String := none) : TlM Dirs := do
             validate { base := dir.toString, tlRel := ".tl" }
           else if ← liftSys (fun e => .mk' .internal s!"{e}") (hasGitBoundary dir) then
             -- the repo root is searched, never ascended past (ADR-0012)
-            throw (noProject s!"in this repository (searched up to its root {dir})")
+            throw (.mk' .noProject
+              s!"no tl project in this repository (searched up to its root {dir}); run `tl init` at the project root and retry (or pass --dir at an initialized state directory). In a linked worktree, tasks already published to the shared local Git ref are available without a remote.")
           else if ← liftSys (fun e => .mk' .internal s!"{e}") (isGitDirLayout dir) then
             -- a bare repo (or a .git interior) bounds the walk the same way a
             -- worktree root does: ascending past it could bind an unrelated

@@ -155,7 +155,8 @@ def storeDiscoveryTests : IO (List Outcome) := do
   outcomes := outcomes ++ [← (do
     match ← runTl (discover none) with
     | .error e => pure (check "bare boundary error message teaches"
-        ((e.message.splitOn "git repository directory").length > 1) e.message)
+        ((e.message.splitOn "git repository directory").length > 1 &&
+          !e.message.contains "shared local Git ref") e.message)
     | .ok _ => pure { name := "bare boundary error message teaches", passed := false,
                       msg := "unexpectedly bound a project" })]
   -- a linked worktree's private gitdir (HEAD but no objects/) is NOT a bare
@@ -241,6 +242,15 @@ def storeDiscoveryTests : IO (List Outcome) := do
   outcomes := outcomes ++
     [← expectCode "an empty dir is not a project" .noProject
         (discover (some emptyDir.toString))]
+  -- Explicit overrides retain the state-directory remedy without a repository hint.
+  for path in [(root / "nope").toString, emptyDir.toString] do
+    outcomes := outcomes ++ [← (do
+      match ← runTl (discover (some path)) with
+      | .error e => pure (check "explicit no-project retains the state directory remedy"
+          (e.code == .noProject && e.message.contains "--dir" &&
+            !e.message.contains "shared local Git ref") e.message)
+      | .ok _ => pure { name := "explicit no-project retains the state directory remedy",
+                        passed := false, msg := "unexpectedly bound a project" })]
   -- a symlinked .tl is refused (T4)
   let lroot ← IO.FS.createTempDir
   symlink (root / ".tl").toString (lroot / ".tl").toString
